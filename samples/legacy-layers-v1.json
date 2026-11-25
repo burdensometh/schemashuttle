@@ -1,0 +1,32 @@
+{
+  "format": "schemashuttle.layers/v1",
+  "layers": [
+    {
+      "id": "legacy-base",
+      "ordinal": 0,
+      "label": "legacy base",
+      "resources": [
+        {
+          "apiVersion": "v1",
+          "kind": "ConfigMap",
+          "metadata": {"name": "legacy-settings", "namespace": "default"},
+          "data": {"mode": "compat"}
+        }
+      ]
+    },
+    {
+      "id": "legacy-site",
+      "ordinal": 1,
+      "label": "legacy site patch",
+      "resources": [
+        {
+          "apiVersion": "v1",
+          "kind": "ConfigMap",
+          "metadata": {"name": "legacy-settings", "namespace": "default"},
+          "data": {"region": "west"}
+        }
+      ]
+    }
+  ]
+}
+

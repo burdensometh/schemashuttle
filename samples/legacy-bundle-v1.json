@@ -1,0 +1,18 @@
+{
+  "format": "schemashuttle.bundle/v1",
+  "revision": 2,
+  "resources": [
+    {
+      "apiVersion": "v1",
+      "kind": "ConfigMap",
+      "metadata": {"name": "legacy-settings", "namespace": "default"},
+      "data": {"mode": "compat", "region": "west"}
+    }
+  ],
+  "origins": [
+    {"resource": "v1|ConfigMap|default|legacy-settings", "path": "/data/mode", "source": "legacy-base", "ordinal": 0, "value": "compat"},
+    {"resource": "v1|ConfigMap|default|legacy-settings", "path": "/data/region", "source": "legacy-site", "ordinal": 1, "value": "west"}
+  ],
+  "references": []
+}
+
