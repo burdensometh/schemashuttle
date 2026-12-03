@@ -25,3 +25,19 @@ The demo creates an in-memory workspace, composes a Deployment and Service, expl
 
 Every layer application is atomic. Preview and publish read immutable snapshots, and publication installs a canonical bundle with a digest checked by the reader.
 
+## Controlled schema rebase
+
+A workspace is pinned to the schema registry it was composed under. A registry switch goes through a staged rebase instead of exporting and rebuilding:
+
+```python
+workspace.rebase("rb-1", new_registry)   # stage and validate a candidate
+workspace.rebase_commit("rb-1")          # atomic switch to the new schema
+# or: workspace.rebase_abort("rb-1")     # discard; live state is unchanged
+```
+
+- `rebase` composes a candidate against the new registry without touching the live snapshot, preview digest or revision. Every resource is re-validated, every typed reference must resolve under the new schema, and every provenance path (keyed `[name]`, composite `[name,port]` or positional `[i]` list segments) is re-expressed in the target schema's shape. Any failure raises `RebaseError` and leaves the registry, revision and preview exactly as they were.
+- While a candidate is staged, `preview()` keeps rendering the old snapshot and old `schema_revision`. `candidate_preview()` and `rebase_status()` expose the staged result.
+- New writes (`apply`, `rename`, `publish`, `checkpoint`) are refused with `rebase-write-rejected`. A workspace created with `rebase_write_policy="queue"` instead queues `apply` requests and replays them under the new schema after the switch; each replay is reported as applied or failed in the commit receipt.
+- `rebase_commit` is atomic around the `before-rebase-commit` fault hook: a failure before the switch leaves the old registry and revision active and the queue intact; a failure after the switch is idempotent on retry.
+- The commit receipt (`RebaseReceipt`) reports the old and new `schema_revision`, old and new resource digest, rewritten provenance paths, reference status counts, and the list/reference/field semantics that changed between the two registries.
+

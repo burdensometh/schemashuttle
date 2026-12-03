@@ -152,6 +152,11 @@ class OriginJournal:
             if not record.deleted and (resource is None or record.resource == resource):
                 yield record
 
+    def records(self) -> Iterable[OriginRecord]:
+        """Every origin record, including tombstones, in deterministic key order."""
+        for key in sorted(self._records):
+            yield self._records[key]
+
     def as_dict(self, *, include_deleted: bool = True, include_values: bool = True) -> dict[str, Any]:
         records = {}
         for key, record in sorted(self._records.items()):

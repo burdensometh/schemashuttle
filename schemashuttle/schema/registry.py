@@ -36,6 +36,9 @@ class SchemaRegistry:
     def for_resource(self, resource: Mapping[str, Any]) -> ResourceSchema:
         return self.get(str(resource.get("apiVersion", "")), str(resource.get("kind", "")))
 
+    def for_identity(self, identity: ResourceId) -> ResourceSchema:
+        return self.get(identity.api_version, identity.kind)
+
     def with_schema(self, schema: ResourceSchema) -> "SchemaRegistry":
         values = dict(self._schemas)
         values[schema.identity] = schema

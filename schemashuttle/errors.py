@@ -45,3 +45,7 @@ class ArtifactError(SchemaShuttleError):
 class WorkspaceError(SchemaShuttleError):
     pass
 
+
+class RebaseError(SchemaShuttleError):
+    pass
+

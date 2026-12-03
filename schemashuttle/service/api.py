@@ -46,3 +46,17 @@ class SchemaShuttleService:
         operation, publication = self.workspace(workspace_id).publish(operation_id, path)
         return {"operation": operation.as_dict(), "publication": publication.as_dict()}
 
+    def rebase(self, workspace_id: str, operation_id: str, registry: SchemaRegistry) -> dict[str, Any]:
+        candidate = self.workspace(workspace_id).rebase(operation_id, registry)
+        status = self.workspace(workspace_id).rebase_status()
+        return {"candidate": candidate.as_dict(), "status": status}
+
+    def rebase_status(self, workspace_id: str) -> dict[str, Any] | None:
+        return self.workspace(workspace_id).rebase_status()
+
+    def rebase_commit(self, workspace_id: str, operation_id: str) -> dict[str, Any]:
+        return self.workspace(workspace_id).rebase_commit(operation_id).as_dict()
+
+    def rebase_abort(self, workspace_id: str, operation_id: str = "") -> None:
+        self.workspace(workspace_id).rebase_abort(operation_id)
+
