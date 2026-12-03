@@ -11,7 +11,7 @@ import tempfile
 from typing import Any, Callable, Mapping
 
 from ..errors import ArtifactError
-from ..model import Snapshot, canonical_json, deep_copy
+from ..model import Snapshot, canonical_json, deep_copy, freeze
 from ..provenance import OriginJournal
 from .canonical import canonical_resources, resource_digest
 
