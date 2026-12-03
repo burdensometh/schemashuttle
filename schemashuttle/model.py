@@ -137,6 +137,20 @@ class Snapshot:
     resources: Mapping[str, dict[str, Any]]
     provenance: Mapping[str, Any]
     references: tuple[Mapping[str, Any], ...] = ()
+    #: Adopted key-version records keyed by declared list path pattern.
+    key_versions: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
+
+    @property
+    def key_evolution(self) -> Mapping[str, Mapping[str, Any]]:
+        """Alias for :attr:`key_versions`."""
+        return self.key_versions
+
+    @property
+    def key_version(self) -> str:
+        """Active version label of the (first/sole) evolved list."""
+        from .schema.evolution import primary_key_version
+
+        return primary_key_version(dict(self.key_versions))
 
     def resource(self, identity: ResourceId | str) -> dict[str, Any] | None:
         key = identity if isinstance(identity, str) else identity.key
@@ -150,4 +164,6 @@ class Snapshot:
             "resources": deep_copy(dict(self.resources)),
             "provenance": deep_copy(dict(self.provenance)),
             "references": deep_copy(list(self.references)),
+            "key_versions": deep_copy(dict(self.key_versions)),
+            "key_evolution": deep_copy(dict(self.key_versions)),
         }

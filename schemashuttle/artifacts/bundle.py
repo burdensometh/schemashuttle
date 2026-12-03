@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from hashlib import sha256
 import json
 import os
@@ -13,6 +13,7 @@ from typing import Any, Callable, Mapping
 from ..errors import ArtifactError
 from ..model import Snapshot, canonical_json, deep_copy
 from ..provenance import OriginJournal
+from ..schema.evolution import primary_key_version
 from .canonical import canonical_resources, resource_digest
 
 
@@ -24,6 +25,19 @@ class PublicationReceipt:
     resource_digest: str
     resource_count: int
     reference_count: int
+    key_versions: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
+
+    @property
+    def key_evolution(self) -> Mapping[str, Mapping[str, Any]]:
+        """Alias for :attr:`key_versions`."""
+        return self.key_versions
+
+    @property
+    def key_version(self) -> str:
+        """Active version label of the (first/sole) evolved list."""
+        from ..schema.evolution import primary_key_version
+
+        return primary_key_version(dict(self.key_versions))
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -33,6 +47,9 @@ class PublicationReceipt:
             "resource_digest": self.resource_digest,
             "resource_count": self.resource_count,
             "reference_count": self.reference_count,
+            "key_version": self.key_version,
+            "key_versions": deep_copy(dict(self.key_versions)),
+            "key_evolution": deep_copy(dict(self.key_versions)),
         }
 
 
@@ -51,6 +68,9 @@ class BundleWriter:
             "resource_digest": resource_digest(snapshot.resources),
             "origins": journal.as_dict(include_deleted=True, include_values=True),
             "references": deep_copy(list(snapshot.references)),
+            "key_version": primary_key_version(dict(snapshot.key_versions or {})),
+            "key_versions": deep_copy(dict(snapshot.key_versions or {})),
+            "key_evolution": deep_copy(dict(snapshot.key_versions or {})),
         }
         digest = sha256(canonical_json(body)).hexdigest()
         return {**body, "digest": digest}
@@ -85,7 +105,11 @@ class BundleWriter:
             except FileNotFoundError:
                 pass
             raise
-        return PublicationReceipt(str(target), snapshot.revision, bundle["digest"], bundle["resource_digest"], len(bundle["resources"]), len(bundle["references"]))
+        return PublicationReceipt(
+            str(target), snapshot.revision, bundle["digest"], bundle["resource_digest"],
+            len(bundle["resources"]), len(bundle["references"]),
+            dict(bundle.get("key_versions", {})),
+        )
 
 
 class BundleReader:
@@ -107,10 +131,12 @@ class BundleReader:
         resources = self._resource_map(value.get("resources", []))
         if resource_digest(resources) != value.get("resource_digest"):
             raise ArtifactError("resource-digest", "resource digest does not match bundle resources")
+        key_versions = value.get("key_versions") or value.get("key_evolution") or {}
         return Snapshot(
             int(value.get("revision", 0)), str(value.get("schema_revision", "")), resources,
             deep_copy(value.get("origins", {"format": "schemashuttle.origins/v2", "records": {}})),
             tuple(deep_copy(value.get("references", []))),
+            dict(deep_copy(key_versions)),
         )
 
     @staticmethod

@@ -8,7 +8,8 @@ from typing import Any, Iterable, Mapping
 
 from ..errors import SchemaError
 from ..model import ResourceId, canonical_json
-from .model import FieldRule, ListRule, ReferenceRule, ResourceSchema
+from .model import FieldRule, KeyVersion, ListRule, ReferenceRule, ResourceSchema
+from .evolution import evolution_for
 
 
 @dataclass(frozen=True)
@@ -80,18 +81,24 @@ class SchemaRegistry:
                 self._validate_node(schema, f"{path}/{key}", child)
         elif isinstance(value, list):
             rule = schema.list_rule(path)
-            seen: set[tuple[Any, ...]] = set()
+            seen: set[tuple[str, tuple[Any, ...]]] = set()
+            evolution = evolution_for(rule, path)
             for index, child in enumerate(value):
                 if rule.mode == "keyed":
                     if not isinstance(child, dict):
                         raise SchemaError("keyed-item-type", "keyed list items must be objects", {"path": path, "index": index})
-                    missing = [key for key in rule.keys if key not in child]
-                    if missing:
-                        raise SchemaError("missing-list-key", "keyed item is missing merge keys", {"path": path, "index": index, "keys": missing})
-                    key_value = tuple(child[key] for key in rule.keys)
-                    if key_value in seen:
-                        raise SchemaError("duplicate-list-key", "keyed list contains a duplicate key", {"path": path, "key": list(key_value)})
-                    seen.add(key_value)
+                    if evolution is not None and evolution.legacy:
+                        key_version = evolution.classify_for_validation(child, index=index)
+                    else:
+                        key_version = evolution.active if evolution is not None else None
+                        missing = [key for key in rule.keys if key not in child]
+                        if missing:
+                            raise SchemaError("missing-list-key", "keyed item is missing merge keys", {"path": path, "index": index, "keys": missing})
+                    key_value = tuple(child[key] for key in key_version.keys)
+                    duplicate_signature = (key_version.version, key_value)
+                    if duplicate_signature in seen:
+                        raise SchemaError("duplicate-list-key", "keyed list contains a duplicate key", {"path": path, "index": index, "key": list(key_value)})
+                    seen.add(duplicate_signature)
                     child_path = f"{path}/[{','.join(map(str, key_value))}]"
                 else:
                     child_path = f"{path}/[{index}]"
@@ -110,7 +117,14 @@ def builtin_registry() -> SchemaRegistry:
         list_rules={
             "/spec/template/spec/containers": ListRule("keyed", ("name",)),
             "/spec/template/spec/containers/[*/env": ListRule("keyed", ("name",)),
-            "/spec/template/spec/containers/[*/ports": ListRule("keyed", ("name", "containerPort")),
+            # Key evolution for container ports: generation v1 merged by name
+            # alone; generation v2 (current) merges by (name, containerPort) so
+            # two ports sharing a name but differing in containerPort coexist.
+            "/spec/template/spec/containers/[*/ports": ListRule(
+                "keyed", ("name", "containerPort"),
+                key_version="v2",
+                key_versions=(KeyVersion("v1", ("name",)),),
+            ),
             "/spec/template/spec/containers/[*/volumeMounts": ListRule("keyed", ("name", "mountPath")),
             "/spec/template/spec/volumes": ListRule("keyed", ("name",)),
             "/spec/template/spec/imagePullSecrets": ListRule("set"),

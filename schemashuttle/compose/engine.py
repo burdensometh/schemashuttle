@@ -9,6 +9,7 @@ from ..errors import ComposeError, SchemaError
 from ..model import Layer, Snapshot, deep_copy
 from ..provenance import OriginJournal
 from ..schema import ResourceSchema, SchemaRegistry
+from ..schema.evolution import evolution_for, key_version_map, resolve_list_item
 from .policy import ConflictPolicy
 
 
@@ -82,7 +83,11 @@ class ComposeEngine:
             applied.append(layer.source.source_id)
 
         revision = (base.revision if base else 0) + len(ordered)
-        snapshot = Snapshot(revision, self.registry.revision, resources, journal.as_dict(include_deleted=True, include_values=True))
+        snapshot = Snapshot(
+            revision, self.registry.revision, resources,
+            journal.as_dict(include_deleted=True, include_values=True),
+            key_versions=key_version_map(self.registry),
+        )
         return ComposeResult(snapshot, journal, tuple(applied), tuple(warnings))
 
     def _write_guard(
@@ -196,33 +201,38 @@ class ComposeEngine:
             journal.seed_tree(resource, path, result, source, schema, operation_id=operation_id)
             return result
 
-        def item_key(item: Any) -> tuple[Any, ...]:
-            if not isinstance(item, dict) or any(key not in item for key in rule.keys):
-                raise ComposeError("missing-list-key", "keyed list item lacks its schema merge key", {"resource": resource, "path": path, "keys": list(rule.keys)})
-            return tuple(item[key] for key in rule.keys)
+        evolution = evolution_for(rule, path)
+        if evolution is None:  # pragma: no cover - mode is keyed above
+            raise ComposeError("schema-list-rule", "keyed list has no key evolution", {"path": path})
 
         result = deep_copy(old)
-        index: dict[tuple[Any, ...], int] = {item_key(item): position for position, item in enumerate(result)}
         for patch_item in patch:
-            key = item_key(patch_item)
-            segment = f"[{','.join(map(str, key))}]"
-            item_path = f"{path}/{segment}"
+            resolution = resolve_list_item(
+                evolution, result, patch_item, resource=resource, path=path,
+            )
+            item_path = f"{path}/{resolution.target_segment}"
+            if resolution.legacy_mapped:
+                warnings.append({
+                    "code": "legacy-key-resolved",
+                    "resource": resource,
+                    "path": path,
+                    "key_version": resolution.version.version,
+                    "segment": resolution.target_segment,
+                    **{k: v for k, v in resolution.detail.items() if k in {"via", "key"}},
+                })
             if is_delete(patch_item):
-                if key in index:
-                    result.pop(index[key])
-                    index = {item_key(item): position for position, item in enumerate(result)}
+                if resolution.found:
+                    result.pop(resolution.index)
                 journal.delete_prefix(resource, item_path, source, operation_id=operation_id)
                 continue
-            if key in index:
-                position = index[key]
+            if resolution.found:
+                position = resolution.index
                 merged = self._merge(resource, item_path, result[position], patch_item, schema, source, journal, peer_group, peer_writes, operation_id, warnings)
                 if merged is DELETE:
                     result.pop(position)
-                    index = {item_key(item): pos for pos, item in enumerate(result)}
                 else:
                     result[position] = merged
             else:
                 result.append(deep_copy(patch_item))
-                index[key] = len(result) - 1
-                journal.seed_tree(resource, item_path, patch_item, source, schema, operation_id=operation_id)
+                journal.seed_tree(resource, f"{path}/{resolution.segment}", patch_item, source, schema, operation_id=operation_id)
         return result

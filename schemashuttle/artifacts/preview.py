@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Mapping
 
 from ..model import Snapshot, deep_copy
@@ -28,6 +28,20 @@ class Preview:
     digest: str
     rendered: str
     differences: tuple[Difference, ...]
+    #: Adopted key-version records keyed by declared list path pattern.
+    key_versions: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
+
+    @property
+    def key_evolution(self) -> Mapping[str, Mapping[str, Any]]:
+        """Alias for :attr:`key_versions` (the adopted key evolution report)."""
+        return self.key_versions
+
+    @property
+    def key_version(self) -> str:
+        """Active version label of the (first/sole) evolved list."""
+        from ..schema.evolution import primary_key_version
+
+        return primary_key_version(dict(self.key_versions))
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -36,6 +50,13 @@ class Preview:
             "digest": self.digest,
             "rendered": self.rendered,
             "differences": [item.as_dict() for item in self.differences],
+            "key_version": self.key_version,
+            "key_versions": deep_copy(dict(self.key_versions)),
+            "key_evolution": deep_copy(dict(self.key_versions)),
+            "key_version_entries": [
+                {"path": path, **deep_copy(dict(record))}
+                for path, record in sorted(self.key_versions.items())
+            ],
         }
 
 
@@ -55,7 +76,11 @@ def _diff(resource: str, path: str, before: Any, after: Any, output: list[Differ
     output.append(Difference(resource, path or "/", "replace", before, after))
 
 
-def create_preview(snapshot: Snapshot, previous: Snapshot | None = None) -> Preview:
+def create_preview(
+    snapshot: Snapshot,
+    previous: Snapshot | None = None,
+    key_versions: Mapping[str, Mapping[str, Any]] | None = None,
+) -> Preview:
     differences: list[Difference] = []
     old = previous.resources if previous else {}
     for key in sorted(set(old) | set(snapshot.resources)):
@@ -65,5 +90,13 @@ def create_preview(snapshot: Snapshot, previous: Snapshot | None = None) -> Prev
             differences.append(Difference(key, "/", "delete-resource", old[key], None))
         else:
             _diff(key, "", old[key], snapshot.resources[key], differences)
-    return Preview(snapshot.revision, snapshot.schema_revision, resource_digest(snapshot.resources), render_json(snapshot.resources), tuple(differences))
+    adopted = snapshot.key_versions if key_versions is None else key_versions
+    return Preview(
+        snapshot.revision,
+        snapshot.schema_revision,
+        resource_digest(snapshot.resources),
+        render_json(snapshot.resources),
+        tuple(differences),
+        dict(adopted or {}),
+    )
 

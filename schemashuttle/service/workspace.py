@@ -18,6 +18,7 @@ from ..model import Layer, ResourceId, Snapshot, SourceRef, canonical_json, deep
 from ..provenance import OriginJournal
 from ..references import build_reference_graph, rename_resource
 from ..schema import SchemaRegistry
+from ..schema.evolution import key_version_map, migrate_snapshot
 
 
 @dataclass(frozen=True)
@@ -57,10 +58,15 @@ class Workspace:
         self.registry = registry
         self.policy = policy or ConflictPolicy()
         self.fault_hook = fault_hook
-        self._snapshot = Snapshot(0, registry.revision, {}, {"format": "schemashuttle.origins/v2", "records": {}})
+        self._snapshot = Snapshot(
+            0, registry.revision, {}, {"format": "schemashuttle.origins/v2", "records": {}},
+            key_versions=key_version_map(registry),
+        )
         self._receipts: dict[str, OperationReceipt] = {}
         self._previous: Snapshot | None = None
         self._lock = RLock()
+        #: Events from the most recent artifact key-evolution migration.
+        self.key_migration_events: tuple[Mapping[str, Any], ...] = ()
 
     @property
     def revision(self) -> int:
@@ -72,6 +78,7 @@ class Workspace:
                 self._snapshot.revision, self._snapshot.schema_revision,
                 deep_copy(dict(self._snapshot.resources)), deep_copy(dict(self._snapshot.provenance)),
                 tuple(deep_copy(list(self._snapshot.references))),
+                dict(deep_copy(dict(self._snapshot.key_versions))),
             )
 
     @staticmethod
@@ -102,7 +109,11 @@ class Workspace:
                 self.fault_hook("before-workspace-commit")
             self._previous = self._snapshot
             self._snapshot = result.snapshot
-            receipt = OperationReceipt(operation_id, "apply", self._snapshot.revision, fingerprint, {"layers": list(result.applied_layers), "warnings": list(result.warnings)})
+            receipt = OperationReceipt(operation_id, "apply", self._snapshot.revision, fingerprint, {
+                "layers": list(result.applied_layers),
+                "warnings": list(result.warnings),
+                "key_versions": dict(result.snapshot.key_versions),
+            })
             self._receipts[operation_id] = receipt
             if self.fault_hook:
                 self.fault_hook("after-workspace-commit")
@@ -121,7 +132,11 @@ class Workspace:
             graph = build_reference_graph(resources, self.registry)
             graph.validate()
             self._previous = self._snapshot
-            self._snapshot = Snapshot(self._snapshot.revision + 1, self.registry.revision, resources, origins.as_dict(include_deleted=True, include_values=True), tuple(graph.as_list()))
+            self._snapshot = Snapshot(
+                self._snapshot.revision + 1, self.registry.revision, resources,
+                origins.as_dict(include_deleted=True, include_values=True), tuple(graph.as_list()),
+                dict(self._snapshot.key_versions),
+            )
             receipt = OperationReceipt(operation_id, "rename", self._snapshot.revision, fingerprint, {"old": target.key, "new": ResourceId(target.api_version, target.kind, target.namespace, new_name).key})
             self._receipts[operation_id] = receipt
             return receipt
@@ -145,12 +160,14 @@ class Workspace:
                 return existing, PublicationReceipt(
                     str(result["path"]), existing.revision, str(result["digest"]), str(result["resource_digest"]),
                     int(result["resource_count"]), int(result["reference_count"]),
+                    dict(result.get("key_versions", {})),
                 )
             graph = build_reference_graph(self._snapshot.resources, self.registry)
             graph.validate()
             publish_snapshot = Snapshot(
                 self._snapshot.revision, self._snapshot.schema_revision, self._snapshot.resources,
                 self._snapshot.provenance, tuple(graph.as_list()),
+                dict(self._snapshot.key_versions),
             )
             publication = BundleWriter(self.fault_hook).write(publish_snapshot, target)
             result = publication.as_dict()
@@ -207,27 +224,46 @@ class Workspace:
             raise WorkspaceError("checkpoint-checksum", "workspace checkpoint checksum does not match")
         if value.get("format") != cls.FORMAT:
             raise WorkspaceError("checkpoint-format", "unsupported workspace checkpoint format")
-        if value.get("schema_revision") != registry.revision:
-            raise WorkspaceError("schema-revision-mismatch", "checkpoint was composed under a different schema registry", {"checkpoint": value.get("schema_revision"), "registry": registry.revision})
+        snapshot = cls._snapshot_from_dict(value["snapshot"])
+        stored_revision = value.get("schema_revision")
+        if stored_revision != registry.revision:
+            # Older checkpoints predate a declared key evolution. Migrate their
+            # provenance segments to the adopted key version before reopening.
+            snapshot, events = migrate_snapshot(snapshot, registry)
+        else:
+            events = []
         workspace = cls(str(value["workspace_id"]), registry, policy=policy, fault_hook=fault_hook)
-        workspace._snapshot = cls._snapshot_from_dict(value["snapshot"])
+        workspace._snapshot = snapshot
         workspace._previous = cls._snapshot_from_dict(value["previous"]) if value.get("previous") else None
         workspace._receipts = {key: OperationReceipt.from_dict(item) for key, item in value.get("receipts", {}).items()}
+        workspace.key_migration_events = tuple(events)
         return workspace
 
     @staticmethod
     def _snapshot_from_dict(value: Mapping[str, Any]) -> Snapshot:
+        key_versions = value.get("key_versions")
+        if not key_versions:
+            key_versions = value.get("key_evolution", {})
         return Snapshot(
             int(value["revision"]), str(value["schema_revision"]), deep_copy(value.get("resources", {})),
             deep_copy(value.get("provenance", {})), tuple(deep_copy(value.get("references", []))),
+            dict(deep_copy(key_versions or {})),
         )
 
     @classmethod
     def from_bundle(cls, workspace_id: str, path: str | Path, registry: SchemaRegistry) -> "Workspace":
         workspace = cls(workspace_id, registry)
         snapshot = BundleReader().read(path)
-        if snapshot.schema_revision not in {registry.revision, "legacy-v1"}:
-            raise WorkspaceError("schema-revision-mismatch", "bundle uses a different schema registry")
-        workspace._snapshot = Snapshot(snapshot.revision, registry.revision, snapshot.resources, snapshot.provenance, snapshot.references)
+        if snapshot.schema_revision == registry.revision:
+            workspace._snapshot = Snapshot(
+                snapshot.revision, registry.revision, snapshot.resources, snapshot.provenance,
+                snapshot.references, dict(snapshot.key_versions or key_version_map(registry)),
+            )
+            return workspace
+        # Published artifacts from an older key regime (including bundle v1's
+        # "legacy-v1" pin) are migrated onto the declared current key versions.
+        migrated, events = migrate_snapshot(snapshot, registry)
+        workspace._snapshot = migrated
+        workspace.key_migration_events = tuple(events)
         return workspace
 

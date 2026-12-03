@@ -1,0 +1,64 @@
+{
+  "format": "schemashuttle.bundle/v1",
+  "revision": 2,
+  "resources": [
+    {
+      "apiVersion": "apps/v1",
+      "kind": "Deployment",
+      "metadata": {"name": "web", "namespace": "demo"},
+      "spec": {
+        "replicas": 2,
+        "template": {
+          "spec": {
+            "containers": [
+              {
+                "name": "web",
+                "image": "example/web:1",
+                "ports": [
+                  {"name": "http", "containerPort": 8080, "protocol": "TCP"}
+                ]
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "apiVersion": "v1",
+      "kind": "ConfigMap",
+      "metadata": {"name": "web-config", "namespace": "demo"},
+      "data": {"mode": "safe"}
+    }
+  ],
+  "origins": [
+    {
+      "resource": "apps/v1|Deployment|demo|web",
+      "path": "/spec/replicas",
+      "source": "legacy-base",
+      "ordinal": 0,
+      "value": 2
+    },
+    {
+      "resource": "apps/v1|Deployment|demo|web",
+      "path": "/spec/template/spec/containers/[web]/ports/[http]/protocol",
+      "source": "legacy-base",
+      "ordinal": 0,
+      "value": "TCP"
+    },
+    {
+      "resource": "apps/v1|Deployment|demo|web",
+      "path": "/spec/template/spec/containers/[web]/ports/[http]/containerPort",
+      "source": "legacy-base",
+      "ordinal": 0,
+      "value": 8080
+    },
+    {
+      "resource": "v1|ConfigMap|demo|web-config",
+      "path": "/data/mode",
+      "source": "legacy-site",
+      "ordinal": 1,
+      "value": "safe"
+    }
+  ],
+  "references": []
+}

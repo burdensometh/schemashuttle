@@ -133,9 +133,16 @@ class OriginJournal:
             rule = schema.list_rule(path)
             if not value:
                 self.record(resource, path, source, [], operation_id=operation_id, sensitive=schema.field_rule(path).sensitive)
+            from ..schema.evolution import evolution_for
+
+            evolution = evolution_for(rule, path) if rule.mode == "keyed" else None
             for index, child in enumerate(value):
                 if rule.mode == "keyed" and isinstance(child, dict):
-                    key_value = tuple(child.get(key) for key in rule.keys)
+                    if evolution is not None:
+                        key_version = evolution.classify(child)
+                        key_value = tuple(child.get(key) for key in key_version.keys)
+                    else:
+                        key_value = tuple(child.get(key) for key in rule.keys)
                     segment = f"[{','.join(map(str, key_value))}]"
                 else:
                     segment = f"[{index}]"
@@ -146,6 +153,33 @@ class OriginJournal:
     def explain(self, resource: str, path: str, *, include_values: bool = True) -> dict[str, Any] | None:
         record = self._records.get(self.key(resource, path))
         return record.as_dict(include_values=include_values) if record else None
+
+    def migrate_path(self, resource: str, old_path: str, new_path: str) -> bool:
+        """Rename an origin record path during a key-version migration.
+
+        If a record already exists at the canonical path (mixed old/new
+        provenance), the migrated record's decisions are folded into it so the
+        shadow history is not lost. Returns whether a record was moved.
+        """
+        old_key = self.key(resource, old_path)
+        new_key = self.key(resource, new_path)
+        record = self._records.pop(old_key, None)
+        if record is None:
+            return False
+        record.path = new_path
+        target = self._records.get(new_key)
+        if target is None:
+            self._records[new_key] = record
+            return True
+        for decision in record.history:
+            target.history.append(decision)
+        if record.winner is not None:
+            target.history.append(record.winner)
+            if target.winner is None:
+                target.winner = record.winner
+        target.deleted = target.deleted or record.deleted
+        target.sensitive = target.sensitive or record.sensitive
+        return True
 
     def live_records(self, resource: str | None = None) -> Iterable[OriginRecord]:
         for record in self._records.values():
