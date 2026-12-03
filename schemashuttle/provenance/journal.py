@@ -72,6 +72,31 @@ class OriginRecord:
         return record
 
 
+def _migration_trace(
+    resource: str,
+    path: str,
+    source: SourceRef,
+    operation_id: str,
+    new_resource: str,
+    reason: str,
+    previous: OriginRecord | None,
+) -> OriginRecord:
+    """Tombstoned record left on the old identity when a resource is renamed.
+
+    It keeps the prior shadow history for traceability, but its winner is a
+    ``rename-source`` decision pointing at ``new_resource`` and ``operation_id``, so
+    the record never claims to own a surviving value.
+    """
+    trace = OriginRecord(resource, path, sensitive=previous.sensitive if previous else False, deleted=True)
+    if previous is not None:
+        trace.history = [item for item in previous.history]
+        if previous.winner is not None:
+            trace.history.append(previous.winner)
+    value = previous.winner.value if previous is not None and previous.winner is not None else None
+    trace.winner = Decision("rename-source", source, deep_copy(value), operation_id, reason, new_resource)
+    return trace
+
+
 class OriginJournal:
     def __init__(self, records: Mapping[str, OriginRecord] | None = None) -> None:
         self._records: dict[str, OriginRecord] = dict(records or {})
@@ -96,13 +121,75 @@ class OriginJournal:
         derived_from: str = "",
         sensitive: bool = False,
         deleted: bool = False,
+        inherit_path: str | None = None,
     ) -> None:
         key = self.key(resource, path)
         record = self._records.get(key)
         if record is None:
             record = OriginRecord(resource, path)
             self._records[key] = record
+            if inherit_path is not None:
+                # Seed a new record with the origin it derives from so the original
+                # source and its shadow history are not lost on a derived write.
+                base = self._records.get(self.key(resource, inherit_path))
+                if base is not None:
+                    record.history = list(base.history)
+                    if base.winner is not None:
+                        record.history.append(base.winner)
+                    record.sensitive = base.sensitive
+                    sensitive = sensitive or base.sensitive
         record.apply(Decision(action, source, deep_copy(value), operation_id, reason, derived_from), deleted=deleted, sensitive=sensitive)
+
+    def migrate_resource(
+        self,
+        old_resource: str,
+        new_resource: str,
+        source: SourceRef,
+        *,
+        operation_id: str = "",
+        reason: str = "",
+    ) -> None:
+        """Re-home every origin record of a renamed resource.
+
+        Surviving (and historical) field records move to ``new_resource`` unchanged so
+        their original winning source and shadow history remain queryable.  The
+        ``old_resource`` identity keeps a tombstoned ``rename-source`` record per path
+        that points at the destination, so the move stays traceable without claiming to
+        own any surviving value.
+        """
+        trace_reason = reason or new_resource
+        if old_resource == new_resource:
+            return
+        originals = [record for record in self._records.values() if record.resource == old_resource]
+        if not originals:
+            # Still leave one traceable marker so a committed move is recognisable even
+            # when the resource never had per-field origins.
+            self._records[self.key(old_resource, "")] = _migration_trace(
+                old_resource, "", source, operation_id, new_resource, trace_reason, None,
+            )
+            return
+        for record in originals:
+            old_key = self.key(old_resource, record.path)
+            new_key = self.key(new_resource, record.path)
+            moved = OriginRecord(
+                new_resource,
+                record.path,
+                winner=record.winner,
+                history=list(record.history),
+                sensitive=record.sensitive,
+                deleted=record.deleted,
+            )
+            existing = self._records.get(new_key)
+            if existing is not None and existing is not record:
+                moved.history = list(existing.history) + moved.history
+                if existing.winner is not None:
+                    moved.history.append(existing.winner)
+                moved.deleted = moved.deleted or existing.deleted
+            trace = _migration_trace(
+                old_resource, record.path, source, operation_id, new_resource, trace_reason, record,
+            )
+            self._records[old_key] = trace
+            self._records[new_key] = moved
 
     def delete_prefix(self, resource: str, path: str, source: SourceRef, *, operation_id: str = "") -> None:
         prefix = self.key(resource, path)
@@ -150,6 +237,12 @@ class OriginJournal:
     def live_records(self, resource: str | None = None) -> Iterable[OriginRecord]:
         for record in self._records.values():
             if not record.deleted and (resource is None or record.resource == resource):
+                yield record
+
+    def all_records(self, resource: str | None = None) -> Iterable[OriginRecord]:
+        """Every record for an identity, including tombstoned migration traces."""
+        for record in self._records.values():
+            if resource is None or record.resource == resource:
                 yield record
 
     def as_dict(self, *, include_deleted: bool = True, include_values: bool = True) -> dict[str, Any]:

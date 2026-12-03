@@ -22,6 +22,7 @@ The demo creates an in-memory workspace, composes a Deployment and Service, expl
 - `{ "$delete": true }` deletes a map field. A keyed-list item with the same marker deletes that item. Ordinary `null` is preserved only when the field schema is nullable.
 - Each committed leaf and keyed item retains its winning layer and ordered shadow history.
 - Typed references are extracted from the committed composite. Publication rejects dangling or ambiguous targets.
+- Renaming a resource moves every surviving origin path to the new identity, leaves the old identity with tombstoned migration traces, and records reference rewrites as derived decisions naming the operation. A collision or invalid reference rejects the whole rename, and replaying the same operation is idempotent.
 
 Every layer application is atomic. Preview and publish read immutable snapshots, and publication installs a canonical bundle with a digest checked by the reader.
 

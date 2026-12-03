@@ -123,6 +123,56 @@ class ArtifactWorkspaceTests(unittest.TestCase):
         resource = workspace.snapshot().resource("apps/v1|Deployment|demo|web")
         self.assertEqual(resource["spec"]["template"]["spec"]["volumes"][0]["configMap"]["name"], "web-settings")
 
+    def test_rename_preserves_origins_under_new_identity(self):
+        workspace = self.workspace()
+        workspace.rename("rename", ResourceId("v1", "ConfigMap", "demo", "web-config"), "web-settings")
+        new_key = "v1|ConfigMap|demo|web-settings"
+        old_key = "v1|ConfigMap|demo|web-config"
+        record = workspace.explain(new_key, "/data/mode")
+        self.assertEqual(record["winner"]["source"]["source_id"], "base")
+        self.assertEqual(record["winner"]["value"], "safe")
+        old = workspace.explain(old_key, "/data/mode")
+        self.assertIsNotNone(old)
+        self.assertTrue(old["deleted"])
+        self.assertEqual(old["winner"]["action"], "rename-source")
+        self.assertEqual(old["winner"]["derived_from"], new_key)
+
+    def test_rename_is_idempotent_on_retry(self):
+        workspace = self.workspace()
+        first = workspace.rename("rename", ResourceId("v1", "ConfigMap", "demo", "web-config"), "web-settings")
+        second = workspace.rename("rename", ResourceId("v1", "ConfigMap", "demo", "web-config"), "web-settings")
+        self.assertEqual(first, second)
+        self.assertEqual(workspace.revision, first.revision)
+        new_key = "v1|ConfigMap|demo|web-settings"
+        self.assertEqual(workspace.explain(new_key, "/data/mode")["history"], [])
+
+    def test_rename_collision_leaves_workspace_unchanged(self):
+        workspace = self.workspace()
+        patch = {"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "web-other", "namespace": "demo"}, "data": {"mode": "other"}}
+        workspace.apply("second", [Layer.create("second", 1, [patch])])
+        before_revision = workspace.revision
+        before_snapshot = workspace.snapshot()
+        with self.assertRaises(Exception) as caught:
+            workspace.rename("rename", ResourceId("v1", "ConfigMap", "demo", "web-config"), "web-other")
+        self.assertEqual(caught.exception.code, "rename-collision")
+        self.assertEqual(workspace.revision, before_revision)
+        self.assertEqual(workspace.snapshot().resources, before_snapshot.resources)
+        self.assertEqual(workspace.snapshot().provenance, before_snapshot.provenance)
+
+    def test_rename_reference_failure_leaves_workspace_unchanged(self):
+        workspace = self.workspace()
+        # A non-optional dangling reference already prevents publication; renaming a
+        # resource cannot repair it, and the failsafe must not partially commit.
+        patch = {"apiVersion": "apps/v1", "kind": "Deployment", "metadata": {"name": "web-two", "namespace": "demo"}, "spec": {"template": {"spec": {"volumes": [{"name": "settings", "configMap": {"name": "missing-config"}}]}}}}
+        workspace.apply("second", [Layer.create("second", 1, [patch])])
+        before = workspace.snapshot()
+        with self.assertRaises(Exception) as caught:
+            workspace.rename("rename", ResourceId("v1", "ConfigMap", "demo", "web-config"), "web-settings")
+        self.assertEqual(caught.exception.code, "invalid-reference-graph")
+        self.assertEqual(workspace.revision, before.revision)
+        self.assertEqual(workspace.snapshot().resources, before.resources)
+        self.assertEqual(workspace.snapshot().provenance, before.provenance)
+
     def test_v1_bundle_import(self):
         resource = config_map()
         payload = {

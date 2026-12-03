@@ -69,6 +69,131 @@ class ProvenanceReferenceTests(unittest.TestCase):
         self.assertEqual(deployment_value["spec"]["template"]["spec"]["volumes"][0]["configMap"]["name"], "web-settings")
         record = journal.explain("apps/v1|Deployment|demo|web", "/spec/template/spec/volumes/[0]/configMap/name")
         self.assertEqual(record["winner"]["action"], "derived-rename")
+        self.assertEqual(record["winner"]["derived_from"], "v1|ConfigMap|demo|web-config")
+        self.assertEqual(record["winner"]["operation_id"], "rename-1")
+
+    def test_rename_moves_all_surviving_origins_to_new_identity(self):
+        result = self.result()
+        source = SourceRef("rename", 2)
+        resources, journal = rename_resource(
+            result.snapshot.resources, self.registry, result.journal,
+            ResourceId("v1", "ConfigMap", "demo", "web-config"), "web-settings", source,
+            operation_id="rename-1",
+        )
+        new_key = "v1|ConfigMap|demo|web-settings"
+        old_key = "v1|ConfigMap|demo|web-config"
+        for path in ("/apiVersion", "/kind", "/metadata/namespace", "/data/mode"):
+            record = journal.explain(new_key, path)
+            self.assertIsNotNone(record, path)
+            self.assertEqual(record["winner"]["action"], "set")
+            self.assertEqual(record["winner"]["source"]["source_id"], "base")
+            self.assertEqual(record["winner"]["value"], result.journal.explain(old_key, path)["winner"]["value"])
+        self.assertEqual(resources[new_key]["data"], {"mode": "safe"})
+
+    def test_rename_leaves_old_identity_as_traceable_migration_only(self):
+        result = self.result()
+        resources, journal = rename_resource(
+            result.snapshot.resources, self.registry, result.journal,
+            ResourceId("v1", "ConfigMap", "demo", "web-config"), "web-settings", SourceRef("rename", 2),
+            operation_id="rename-1",
+        )
+        old_key = "v1|ConfigMap|demo|web-config"
+        new_key = "v1|ConfigMap|demo|web-settings"
+        self.assertEqual(list(journal.live_records(old_key)), [])
+        traces = list(journal.all_records(old_key))
+        self.assertTrue(traces)
+        for trace in traces:
+            self.assertTrue(trace.deleted)
+            self.assertEqual(trace.winner.action, "rename-source")
+            self.assertEqual(trace.winner.derived_from, new_key)
+            self.assertEqual(trace.winner.reason, f"migrated to {new_key}")
+            self.assertEqual(trace.winner.operation_id, "rename-1")
+
+    def test_derived_reference_records_original_source_and_operation(self):
+        result = self.result()
+        source = SourceRef("rename", 2)
+        resources, journal = rename_resource(
+            result.snapshot.resources, self.registry, result.journal,
+            ResourceId("v1", "ConfigMap", "demo", "web-config"), "web-settings", source,
+            operation_id="rename-1",
+        )
+        deployment = "apps/v1|Deployment|demo|web"
+        path = "/spec/template/spec/volumes/[0]/configMap/name"
+        record = journal.explain(deployment, path)
+        self.assertEqual(record["winner"]["operation_id"], "rename-1")
+        self.assertEqual(record["winner"]["derived_from"], "v1|ConfigMap|demo|web-config")
+        self.assertEqual(record["winner"]["value"], "web-settings")
+        # The original source of the reference value survives as shadow history.
+        self.assertEqual([item["source"]["source_id"] for item in record["history"]], ["base"])
+        # The journal's keyed-list path agrees with the numeric reference path.
+        keyed = journal.explain(deployment, "/spec/template/spec/volumes/[settings]/configMap/name")
+        self.assertEqual(keyed["winner"]["value"], "web-settings")
+        self.assertEqual(keyed["winner"]["operation_id"], "rename-1")
+
+    def test_rename_carries_sensitive_redaction(self):
+        result = self.result()
+        _, journal = rename_resource(
+            result.snapshot.resources, self.registry, result.journal,
+            ResourceId("v1", "Secret", "demo", "web-secret"), "web-token", SourceRef("rename", 2),
+            operation_id="rename-1",
+        )
+        new_key = "v1|Secret|demo|web-token"
+        self.assertTrue(journal.explain(new_key, "/data/token")["sensitive"])
+        self.assertEqual(journal.explain(new_key, "/data/token")["winner"]["value"], "<redacted>")
+
+    def test_rename_retry_does_not_append_history(self):
+        result = self.result()
+        resources, journal = rename_resource(
+            result.snapshot.resources, self.registry, result.journal,
+            ResourceId("v1", "ConfigMap", "demo", "web-config"), "web-settings", SourceRef("rename", 2),
+            operation_id="rename-1",
+        )
+        before = journal.as_dict()
+        _, again = rename_resource(
+            resources, self.registry, journal,
+            ResourceId("v1", "ConfigMap", "demo", "web-config"), "web-settings", SourceRef("rename", 2),
+            operation_id="rename-1",
+        )
+        self.assertEqual(again.as_dict(), before)
+        new_key = "v1|ConfigMap|demo|web-settings"
+        self.assertEqual(journal.explain(new_key, "/data/mode")["history"], [])
+
+    def test_rename_collision_leaves_every_layer_untouched(self):
+        result = self.result()
+        resources = dict(result.snapshot.resources)
+        clash = config_map()
+        clash["metadata"] = {"name": "web-other", "namespace": "demo"}
+        resources["v1|ConfigMap|demo|web-other"] = clash
+        original_journal = result.journal.as_dict()
+        with self.assertRaises(ReferenceError) as caught:
+            rename_resource(
+                resources, self.registry, result.journal,
+                ResourceId("v1", "ConfigMap", "demo", "web-config"), "web-other", SourceRef("rename", 2),
+                operation_id="rename-1",
+            )
+        self.assertEqual(caught.exception.code, "rename-collision")
+        self.assertEqual(result.journal.as_dict(), original_journal)
+        self.assertIn("v1|ConfigMap|demo|web-config", resources)
+
+    def test_rename_reference_failure_leaves_every_layer_untouched(self):
+        result = self.result()
+        # A same-kind resource at the new name would be a collision; instead add a
+        # non-optional dangling reference so post-rename resolution fails.
+        broken = deployment()
+        broken["metadata"] = {"name": "web-two", "namespace": "demo"}
+        broken["spec"]["template"]["spec"]["volumes"][0]["configMap"]["name"] = "missing-config"
+        resources = dict(result.snapshot.resources)
+        resources["apps/v1|Deployment|demo|web-two"] = broken
+        original_journal = result.journal.as_dict()
+        with self.assertRaises(ReferenceError) as caught:
+            rename_resource(
+                resources, self.registry, result.journal,
+                ResourceId("v1", "ConfigMap", "demo", "web-config"), "web-settings", SourceRef("rename", 2),
+                operation_id="rename-1",
+            )
+        self.assertEqual(caught.exception.code, "invalid-reference-graph")
+        self.assertEqual(result.journal.as_dict(), original_journal)
+        self.assertIn("v1|ConfigMap|demo|web-config", resources)
 
 
 if __name__ == "__main__":
