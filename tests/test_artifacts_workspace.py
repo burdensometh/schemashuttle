@@ -31,9 +31,11 @@ class ArtifactWorkspaceTests(unittest.TestCase):
 
     def test_operation_id_cannot_change_input(self):
         workspace = Workspace("test", self.registry)
-        workspace.apply("same", [Layer.create("base", 0, [deployment()])])
+        workspace.apply("same", [Layer.create("base", 0, [config_map()])])
+        other = config_map()
+        other["data"]["mode"] = "fast"
         with self.assertRaises(WorkspaceError):
-            workspace.apply("same", [Layer.create("other", 0, [config_map()])])
+            workspace.apply("same", [Layer.create("other", 0, [other])])
 
     def test_preview_is_immutable_across_next_apply(self):
         workspace = self.workspace()
@@ -66,9 +68,16 @@ class ArtifactWorkspaceTests(unittest.TestCase):
                 BundleReader().read(path)
 
     def test_publish_rejects_dangling_reference(self):
-        workspace = Workspace("test", self.registry)
-        workspace.apply("base", [Layer.create("base", 0, [deployment()])])
+        # A legacy v1 import can carry a dangling reference (imports are not apply).
+        payload = {
+            "format": "schemashuttle.bundle/v1", "revision": 1,
+            "resources": [deployment()],
+            "origins": [],
+        }
         with tempfile.TemporaryDirectory() as directory:
+            legacy = Path(directory) / "legacy.json"
+            legacy.write_text(json.dumps(payload), encoding="utf-8")
+            workspace = Workspace.from_bundle("legacy", legacy, self.registry)
             with self.assertRaises(Exception):
                 workspace.publish("publish", Path(directory) / "bundle.json")
 
@@ -100,7 +109,7 @@ class ArtifactWorkspaceTests(unittest.TestCase):
                 raise RuntimeError("injected")
         workspace = Workspace("test", self.registry, fault_hook=fault)
         with self.assertRaises(RuntimeError):
-            workspace.apply("base", [Layer.create("base", 0, [deployment()])])
+            workspace.apply("base", [Layer.create("base", 0, [deployment(), config_map()])])
         self.assertEqual(workspace.revision, 0)
 
     def test_fault_after_commit_retry_returns_existing_receipt(self):
@@ -110,7 +119,7 @@ class ArtifactWorkspaceTests(unittest.TestCase):
                 fired["value"] = True
                 raise RuntimeError("injected")
         workspace = Workspace("test", self.registry, fault_hook=fault)
-        layer = Layer.create("base", 0, [deployment()])
+        layer = Layer.create("base", 0, [deployment(), config_map()])
         with self.assertRaises(RuntimeError):
             workspace.apply("base", [layer])
         receipt = workspace.apply("base", [layer])

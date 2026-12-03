@@ -12,11 +12,11 @@ from threading import RLock
 from typing import Any, Callable, Iterable, Mapping
 
 from ..artifacts import BundleReader, BundleWriter, Preview, PublicationReceipt, create_preview
-from ..compose import ComposeEngine, ConflictPolicy
+from ..compose import ComposeEngine, ComposeResult, ConflictPolicy
 from ..errors import WorkspaceError
 from ..model import Layer, ResourceId, Snapshot, SourceRef, canonical_json, deep_copy
 from ..provenance import OriginJournal
-from ..references import build_reference_graph, rename_resource
+from ..references import CandidateReport, build_reference_graph, rename_resource, validate_candidate_references
 from ..schema import SchemaRegistry
 
 
@@ -86,6 +86,39 @@ class Workspace:
             raise WorkspaceError("operation-id-reused", "operation id is already bound to different input", {"operation_id": operation_id})
         return existing
 
+    def _compose(self, operation_id: str, layers: Iterable[Layer]) -> ComposeResult:
+        layer_values = tuple(layers)
+        if self._snapshot.schema_revision != self.registry.revision:
+            raise WorkspaceError("schema-revision-mismatch", "workspace is pinned to a different schema revision")
+        engine = ComposeEngine(self.registry, self.policy)
+        return engine.compose(layer_values, base=self._snapshot, operation_id=operation_id)
+
+    def _candidate_report(self, composed: ComposeResult) -> CandidateReport:
+        """Compare the committed graph with the whole result before accepting it."""
+        return self._candidate_report_for(composed.snapshot.resources)
+
+    def _candidate_report_for(self, candidate_resources: Mapping[str, dict[str, Any]]) -> CandidateReport:
+        return validate_candidate_references(self._snapshot.resources, candidate_resources, self.registry)
+
+    def plan(self, operation_id: str, layers: Iterable[Layer]) -> dict[str, Any]:
+        """Report the reference changes a layer stack would cause without committing it.
+
+        The candidate is composed against the current revision but never installed:
+        no revision, receipt or formal reference graph changes. A failing candidate
+        is reported rather than raised, so callers can inspect the rejection.
+        """
+        with self._lock:
+            composed = self._compose(operation_id, layers)
+            report = self._candidate_report(composed)
+            return {
+                "operation_id": operation_id,
+                "revision": composed.snapshot.revision,
+                "accepted": report.accepted,
+                "layers": list(composed.applied_layers),
+                "warnings": list(composed.warnings),
+                "references": report.as_dict(),
+            }
+
     def apply(self, operation_id: str, layers: Iterable[Layer]) -> OperationReceipt:
         layer_values = tuple(layers)
         payload = [layer.as_dict() for layer in layer_values]
@@ -94,15 +127,22 @@ class Workspace:
             existing = self._idempotent(operation_id, fingerprint)
             if existing:
                 return existing
-            if self._snapshot.schema_revision != self.registry.revision:
-                raise WorkspaceError("schema-revision-mismatch", "workspace is pinned to a different schema revision")
-            engine = ComposeEngine(self.registry, self.policy)
-            result = engine.compose(layer_values, base=self._snapshot, operation_id=operation_id)
+            result = self._compose(operation_id, layer_values)
+            report = self._candidate_report(result)
+            # Reject the whole stack before any part of it becomes committed state.
+            report.validate()
             if self.fault_hook:
                 self.fault_hook("before-workspace-commit")
+            snapshot = Snapshot(
+                result.snapshot.revision, result.snapshot.schema_revision, result.snapshot.resources,
+                result.snapshot.provenance, tuple(report.graph.as_list()),
+            )
             self._previous = self._snapshot
-            self._snapshot = result.snapshot
-            receipt = OperationReceipt(operation_id, "apply", self._snapshot.revision, fingerprint, {"layers": list(result.applied_layers), "warnings": list(result.warnings)})
+            self._snapshot = snapshot
+            receipt = OperationReceipt(
+                operation_id, "apply", self._snapshot.revision, fingerprint,
+                {"layers": list(result.applied_layers), "warnings": list(result.warnings), "references": report.as_dict()},
+            )
             self._receipts[operation_id] = receipt
             if self.fault_hook:
                 self.fault_hook("after-workspace-commit")
@@ -118,11 +158,18 @@ class Workspace:
             source = SourceRef(f"operation:{operation_id}", self._snapshot.revision + 1, 0, "rename")
             journal = OriginJournal.from_dict(self._snapshot.provenance)
             resources, origins = rename_resource(self._snapshot.resources, self.registry, journal, target, new_name, source, operation_id=operation_id)
-            graph = build_reference_graph(resources, self.registry)
-            graph.validate()
+            report = self._candidate_report_for(resources)
+            report.validate()
             self._previous = self._snapshot
-            self._snapshot = Snapshot(self._snapshot.revision + 1, self.registry.revision, resources, origins.as_dict(include_deleted=True, include_values=True), tuple(graph.as_list()))
-            receipt = OperationReceipt(operation_id, "rename", self._snapshot.revision, fingerprint, {"old": target.key, "new": ResourceId(target.api_version, target.kind, target.namespace, new_name).key})
+            self._snapshot = Snapshot(self._snapshot.revision + 1, self.registry.revision, resources, origins.as_dict(include_deleted=True, include_values=True), tuple(report.graph.as_list()))
+            receipt = OperationReceipt(
+                operation_id, "rename", self._snapshot.revision, fingerprint,
+                {
+                    "old": target.key,
+                    "new": ResourceId(target.api_version, target.kind, target.namespace, new_name).key,
+                    "references": report.as_dict(),
+                },
+            )
             self._receipts[operation_id] = receipt
             return receipt
 

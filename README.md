@@ -8,6 +8,7 @@ The implementation uses only Python's standard library. JSON is accepted everywh
 
 ```bash
 python -m schemashuttle.service.cli demo
+python -m schemashuttle.service.cli plan samples/base.json
 python -m unittest discover -s tests -v
 python scripts/workload.py --items 1000 --layers 8
 ```
@@ -22,6 +23,7 @@ The demo creates an in-memory workspace, composes a Deployment and Service, expl
 - `{ "$delete": true }` deletes a map field. A keyed-list item with the same marker deletes that item. Ordinary `null` is preserved only when the field schema is nullable.
 - Each committed leaf and keyed item retains its winning layer and ordered shadow history.
 - Typed references are extracted from the committed composite. Publication rejects dangling or ambiguous targets.
+- Candidate reference validation runs before an apply commits. The whole layer stack is composed against the current revision, added/removed/retargeted edges are computed from the final state, and the stack is rejected if any required reference is dangling or ambiguous. Optional missing targets are recorded in the operation receipt instead. A rejected candidate changes no revision, resources or committed reference graph; a later apply or publish is unaffected. `workspace.plan(...)` performs the same check without committing.
 
 Every layer application is atomic. Preview and publish read immutable snapshots, and publication installs a canonical bundle with a digest checked by the reader.
 

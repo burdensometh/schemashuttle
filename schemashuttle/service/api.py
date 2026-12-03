@@ -36,6 +36,9 @@ class SchemaShuttleService:
     def apply(self, workspace_id: str, operation_id: str, layers: Iterable[Layer]) -> dict[str, Any]:
         return self.workspace(workspace_id).apply(operation_id, layers).as_dict()
 
+    def plan(self, workspace_id: str, operation_id: str, layers: Iterable[Layer]) -> dict[str, Any]:
+        return self.workspace(workspace_id).plan(operation_id, layers)
+
     def preview(self, workspace_id: str) -> dict[str, Any]:
         return self.workspace(workspace_id).preview().as_dict()
 

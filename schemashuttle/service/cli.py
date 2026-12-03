@@ -40,12 +40,18 @@ def main(argv: list[str] | None = None) -> int:
     compose = subparsers.add_parser("compose")
     compose.add_argument("layers", nargs="+")
     compose.add_argument("--publish")
+    plan = subparsers.add_parser("plan")
+    plan.add_argument("layers", nargs="+")
     args = parser.parse_args(argv)
     try:
         if args.command == "demo":
             return _demo()
         workspace = Workspace("cli", builtin_registry())
         layers = [load_layer(path, ordinal) for ordinal, path in enumerate(args.layers)]
+        if args.command == "plan":
+            result = workspace.plan("cli-plan", layers)
+            print(json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True))
+            return 0 if result["accepted"] else 2
         workspace.apply("cli-compose", layers)
         if args.publish:
             workspace.publish("cli-publish", args.publish)
