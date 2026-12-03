@@ -42,6 +42,63 @@ class OperationReceipt:
         return cls(str(value["operation_id"]), str(value["action"]), int(value["revision"]), str(value["fingerprint"]), deep_copy(value.get("result", {})))
 
 
+_PUBLISH_INTENT_FORMAT = "schemashuttle.publish-intent/v1"
+
+
+def _publish_intent_path(target: Path) -> Path:
+    return target.parent / f".{target.name}.publish.json"
+
+
+def _read_publish_intent(path: Path) -> dict[str, Any] | None:
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(value, dict) or value.get("format") != _PUBLISH_INTENT_FORMAT:
+        return None
+    return value
+
+
+def _write_publish_intent(path: Path, body: Mapping[str, Any]) -> None:
+    encoded = json.dumps(body, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n"
+    fd, temporary = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(encoded)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, path)
+    except Exception:
+        try:
+            os.unlink(temporary)
+        except FileNotFoundError:
+            pass
+        raise
+    try:
+        directory_fd = os.open(path.parent, os.O_RDONLY)
+        try:
+            os.fsync(directory_fd)
+        finally:
+            os.close(directory_fd)
+    except OSError:
+        pass
+
+
+def _discard_publish_intent(path: Path, body: Mapping[str, Any]) -> None:
+    # Best effort, and only ever removes the journal this operation wrote: a
+    # journal superseded by another publish is left untouched.
+    try:
+        current = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return
+    if current != dict(body):
+        return
+    try:
+        path.unlink()
+    except OSError:
+        pass
+
+
 class Workspace:
     FORMAT = "schemashuttle.workspace/v2"
 
@@ -59,6 +116,7 @@ class Workspace:
         self.fault_hook = fault_hook
         self._snapshot = Snapshot(0, registry.revision, {}, {"format": "schemashuttle.origins/v2", "records": {}})
         self._receipts: dict[str, OperationReceipt] = {}
+        self._publish_intents: dict[Path, dict[str, Any]] = {}
         self._previous: Snapshot | None = None
         self._lock = RLock()
 
@@ -152,12 +210,107 @@ class Workspace:
                 self._snapshot.revision, self._snapshot.schema_revision, self._snapshot.resources,
                 self._snapshot.provenance, tuple(graph.as_list()),
             )
-            publication = BundleWriter(self.fault_hook).write(publish_snapshot, target)
-            result = publication.as_dict()
-            receipt = OperationReceipt(operation_id, "publish", self._snapshot.revision, fingerprint, result)
+            bundle = BundleWriter().build(publish_snapshot)
+            encoded = BundleWriter.encode(bundle)
+            target_path = Path(target)
+            intent_path = _publish_intent_path(target_path)
+            intent = _read_publish_intent(intent_path)
+            if intent is not None and str(intent.get("operation_id", "")) == operation_id:
+                if str(intent.get("fingerprint", "")) != fingerprint:
+                    raise WorkspaceError("operation-id-reused", "operation id is already bound to different input", {"operation_id": operation_id})
+                if self._target_matches(target_path, encoded):
+                    # A previous attempt committed the bundle but its receipt was
+                    # never persisted; restore that receipt without rewriting.
+                    publication = self._publication(target_path, bundle)
+                    receipt = OperationReceipt(operation_id, "publish", publish_snapshot.revision, fingerprint, publication.as_dict())
+                    self._receipts[operation_id] = receipt
+                    self._snapshot = publish_snapshot
+                    self._publish_intents[intent_path] = intent
+                    return receipt, publication
+                # The attempt stopped before the atomic replace: drop only the
+                # temp file it recorded, then complete the write below.
+                self._discard_staged_temp(target_path, intent)
+            publication = self._commit_publish(bundle, encoded, target_path, operation_id, fingerprint)
+            receipt = OperationReceipt(operation_id, "publish", publish_snapshot.revision, fingerprint, publication.as_dict())
             self._receipts[operation_id] = receipt
             self._snapshot = publish_snapshot
             return receipt, publication
+
+    @staticmethod
+    def _publication(target: Path, bundle: Mapping[str, Any]) -> PublicationReceipt:
+        return PublicationReceipt(
+            str(target), int(bundle["revision"]), str(bundle["digest"]), str(bundle["resource_digest"]),
+            len(bundle["resources"]), len(bundle["references"]),
+        )
+
+    @staticmethod
+    def _target_matches(target: Path, encoded: str) -> bool:
+        try:
+            return target.read_bytes() == encoded.encode("utf-8")
+        except OSError:
+            return False
+
+    @staticmethod
+    def _discard_staged_temp(target: Path, intent: Mapping[str, Any]) -> None:
+        name = str(intent.get("temp", ""))
+        if not name or Path(name).name != name:
+            return
+        try:
+            (target.parent / name).unlink()
+        except OSError:
+            pass
+
+    def _commit_publish(
+        self,
+        bundle: Mapping[str, Any],
+        encoded: str,
+        target: Path,
+        operation_id: str,
+        fingerprint: str,
+    ) -> PublicationReceipt:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        intent_path = _publish_intent_path(target)
+        fd, temporary = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=target.parent)
+        intent = {
+            "format": _PUBLISH_INTENT_FORMAT,
+            "operation_id": operation_id,
+            "fingerprint": fingerprint,
+            "path": str(target),
+            "revision": int(bundle["revision"]),
+            "digest": str(bundle["digest"]),
+            "temp": Path(temporary).name,
+        }
+        replaced = False
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+                handle.write(encoded)
+                handle.flush()
+                os.fsync(handle.fileno())
+            if self.fault_hook:
+                self.fault_hook("before-replace")
+            _write_publish_intent(intent_path, intent)
+            os.replace(temporary, target)
+            replaced = True
+            if self.fault_hook:
+                self.fault_hook("after-replace")
+            try:
+                directory_fd = os.open(target.parent, os.O_RDONLY)
+                try:
+                    os.fsync(directory_fd)
+                finally:
+                    os.close(directory_fd)
+            except OSError:
+                pass
+        except Exception:
+            if not replaced:
+                try:
+                    os.unlink(temporary)
+                except FileNotFoundError:
+                    pass
+                _discard_publish_intent(intent_path, intent)
+            raise
+        self._publish_intents[intent_path] = intent
+        return self._publication(target, bundle)
 
     def checkpoint(self, path: str | Path) -> str:
         with self._lock:
@@ -186,7 +339,16 @@ class Workspace:
                 except FileNotFoundError:
                     pass
                 raise
+            self._retire_publish_intents()
             return body["checksum"]
+
+    def _retire_publish_intents(self) -> None:
+        # Receipts are durable once the checkpoint is written, so the publish
+        # journals this workspace owns can be retired. Journals superseded by
+        # another publish do not match the recorded body and are left alone.
+        for intent_path, intent in list(self._publish_intents.items()):
+            _discard_publish_intent(intent_path, intent)
+            self._publish_intents.pop(intent_path, None)
 
     @classmethod
     def reopen(

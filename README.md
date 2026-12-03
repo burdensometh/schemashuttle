@@ -25,3 +25,5 @@ The demo creates an in-memory workspace, composes a Deployment and Service, expl
 
 Every layer application is atomic. Preview and publish read immutable snapshots, and publication installs a canonical bundle with a digest checked by the reader.
 
+Publication is a recoverable transaction. Before the atomic replace, the workspace journals the operation id, input fingerprint, and expected digest next to the target (`.{name}.publish.json`). If the process exits after the replace but before the receipt is checkpointed, a retried publish recognizes the committed bundle byte-for-byte, restores the original receipt without rewriting, and still rejects the same operation id bound to different input. A target holding other content is completed with a real write, never mistaken for a success. Journals and staged temp files are cleaned up only by the operation that owns them — checkpoint retires a journal solely when its on-disk content still matches what that workspace wrote.
+

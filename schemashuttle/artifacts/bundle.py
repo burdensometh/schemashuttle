@@ -55,11 +55,15 @@ class BundleWriter:
         digest = sha256(canonical_json(body)).hexdigest()
         return {**body, "digest": digest}
 
+    @staticmethod
+    def encode(bundle: Mapping[str, Any]) -> str:
+        return json.dumps(bundle, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n"
+
     def write(self, snapshot: Snapshot, path: str | Path) -> PublicationReceipt:
         target = Path(path)
         target.parent.mkdir(parents=True, exist_ok=True)
         bundle = self.build(snapshot)
-        encoded = json.dumps(bundle, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n"
+        encoded = self.encode(bundle)
         fd, temporary = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=target.parent)
         try:
             with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
