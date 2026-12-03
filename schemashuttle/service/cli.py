@@ -45,7 +45,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "demo":
             return _demo()
         workspace = Workspace("cli", builtin_registry())
-        layers = [load_layer(path, ordinal) for ordinal, path in enumerate(args.layers)]
+        layers = [load_layer(path, ordinal, registry=builtin_registry()) for ordinal, path in enumerate(args.layers)]
         workspace.apply("cli-compose", layers)
         if args.publish:
             workspace.publish("cli-publish", args.publish)

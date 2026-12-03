@@ -117,7 +117,12 @@ def builtin_registry() -> SchemaRegistry:
             "/spec/template/spec/containers/[*/command": ListRule("atomic"),
             "/spec/template/spec/containers/[*/args": ListRule("ordered"),
         },
-        field_rules={**common_fields, "/spec/replicas": FieldRule("integer"), "/spec/revisionHistoryLimit": FieldRule("integer", nullable=True)},
+        field_rules={
+            **common_fields,
+            "/spec/replicas": FieldRule("integer"),
+            "/spec/revisionHistoryLimit": FieldRule("integer", nullable=True),
+            "/spec/template/spec/containers/[*/ports/[*/containerPort": FieldRule("integer"),
+        },
         reference_rules={
             "/spec/template/spec/volumes/[*/configMap/name": ReferenceRule(("ConfigMap",), ("v1",)),
             "/spec/template/spec/volumes/[*/secret/secretName": ReferenceRule(("Secret",), ("v1",), optional=True),
@@ -127,7 +132,7 @@ def builtin_registry() -> SchemaRegistry:
     service = ResourceSchema(
         "v1", "Service",
         list_rules={"/spec/ports": ListRule("keyed", ("name", "port"))},
-        field_rules=common_fields,
+        field_rules={**common_fields, "/spec/ports/[*/port": FieldRule("integer")},
         reference_rules={"/metadata/annotations/schemashuttle.io~1target": ReferenceRule(("Deployment",), ("apps/v1",), optional=True)},
     )
     config_map = ResourceSchema("v1", "ConfigMap", field_rules=common_fields)

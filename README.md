@@ -25,3 +25,29 @@ The demo creates an in-memory workspace, composes a Deployment and Service, expl
 
 Every layer application is atomic. Preview and publish read immutable snapshots, and publication installs a canonical bundle with a digest checked by the reader.
 
+## Schema-aware decoding
+
+Loading runs in two stages. The lexical parser (JSON or the bounded YAML subset)
+builds the structure and, for YAML, a source map for every leaf scalar. A
+schema-aware decoder then walks every document against the schema registry
+before any layer exists:
+
+- Quoted scalars are never coerced. `"080"` stays a string and fails a field
+  declared as an integer instead of silently becoming the number 80; a plain
+  `080` fails the same way because the YAML subset keeps leading-zero values
+  as strings.
+- Explicit `null`, `~`, empty values and JSON `null` are accepted only at
+  nullable fields. A quoted `"null"` is a string, not a null.
+- Integers outside the signed 64-bit range and non-finite numbers are rejected
+  as `numeric-overflow`.
+- Keyed-list merge keys are checked for presence, uniqueness and type, so a
+  bad merge key is reported before composition rather than producing an
+  ambiguous item.
+
+Errors carry the originating source, document index, schema path and, for YAML,
+the line, column and quoting style. All documents of a multi-document source are
+decoded together: if any document fails, the whole source is rejected and no
+layer is created. JSON and YAML expressing the same values traverse the same
+checks and therefore produce identical composites and provenance summaries.
+
+
