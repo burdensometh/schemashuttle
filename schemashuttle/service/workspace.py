@@ -13,6 +13,7 @@ from typing import Any, Callable, Iterable, Mapping
 
 from ..artifacts import BundleReader, BundleWriter, Preview, PublicationReceipt, create_preview
 from ..compose import ComposeEngine, ConflictPolicy
+from ..disclosure import DisclosurePolicy, render_audit_view, verify_continuity
 from ..errors import WorkspaceError
 from ..model import Layer, ResourceId, Snapshot, SourceRef, canonical_json, deep_copy
 from ..provenance import OriginJournal
@@ -72,6 +73,7 @@ class Workspace:
                 self._snapshot.revision, self._snapshot.schema_revision,
                 deep_copy(dict(self._snapshot.resources)), deep_copy(dict(self._snapshot.provenance)),
                 tuple(deep_copy(list(self._snapshot.references))),
+                deep_copy(dict(self._snapshot.disclosure_policy)) if self._snapshot.disclosure_policy is not None else None,
             )
 
     @staticmethod
@@ -121,23 +123,56 @@ class Workspace:
             graph = build_reference_graph(resources, self.registry)
             graph.validate()
             self._previous = self._snapshot
-            self._snapshot = Snapshot(self._snapshot.revision + 1, self.registry.revision, resources, origins.as_dict(include_deleted=True, include_values=True), tuple(graph.as_list()))
+            self._snapshot = Snapshot(self._snapshot.revision + 1, self.registry.revision, resources, origins.as_dict(include_deleted=True, include_values=True, audit=True, include_deleted_flag=True), tuple(graph.as_list()))
             receipt = OperationReceipt(operation_id, "rename", self._snapshot.revision, fingerprint, {"old": target.key, "new": ResourceId(target.api_version, target.kind, target.namespace, new_name).key})
             self._receipts[operation_id] = receipt
             return receipt
 
-    def explain(self, resource: ResourceId | str, path: str, *, include_values: bool = True) -> dict[str, Any] | None:
+    def explain(self, resource: ResourceId | str, path: str, *, include_values: bool = True, audit: bool = False) -> dict[str, Any] | None:
         key = resource if isinstance(resource, str) else resource.key
         with self._lock:
-            return OriginJournal.from_dict(self._snapshot.provenance).explain(key, path, include_values=include_values)
+            return OriginJournal.from_dict(self._snapshot.provenance).explain(key, path, include_values=include_values, audit=audit)
+
+    def audit_view(self) -> dict[str, Any]:
+        """Authorized provenance view: full values, full history and the
+        per-record continuity anchors used to check a published bundle."""
+        with self._lock:
+            return render_audit_view(OriginJournal.from_dict(self._snapshot.provenance))
+
+    def verify_publication(self, path: str | Path) -> dict[str, Any]:
+        """Verify that the event chain held by this workspace matches the
+        disclosure commitments of a previously published bundle."""
+        # Reading through BundleReader validates the outer digest, resource
+        # digest and the internal consistency of the disclosure anchors.
+        BundleReader().read(path)
+        bundle = json.loads(Path(path).read_text(encoding="utf-8"))
+        disclosure = bundle.get("disclosure")
+        if not isinstance(disclosure, dict):
+            raise WorkspaceError(
+                "disclosure-missing", "bundle carries no disclosure block; nothing to verify",
+                {"path": str(path)},
+            )
+        with self._lock:
+            journal = OriginJournal.from_dict(self._snapshot.provenance)
+        return verify_continuity(journal, disclosure)
 
     def preview(self) -> Preview:
         with self._lock:
             return create_preview(self._snapshot, self._previous)
 
-    def publish(self, operation_id: str, path: str | Path) -> tuple[OperationReceipt, PublicationReceipt]:
+    def publish(
+        self,
+        operation_id: str,
+        path: str | Path,
+        policy: DisclosurePolicy | Mapping[str, Any] | None = None,
+    ) -> tuple[OperationReceipt, PublicationReceipt]:
         target = str(Path(path).resolve())
-        fingerprint = self._fingerprint("publish", {"path": target, "revision": self._snapshot.revision})
+        policy_document = self._policy_document(policy)
+        policy_version = str(policy_document.get("version", "")) if policy_document else ""
+        fingerprint = self._fingerprint(
+            "publish",
+            {"path": target, "revision": self._snapshot.revision, "disclosure_policy": policy_document},
+        )
         with self._lock:
             existing = self._idempotent(operation_id, fingerprint)
             if existing:
@@ -145,12 +180,13 @@ class Workspace:
                 return existing, PublicationReceipt(
                     str(result["path"]), existing.revision, str(result["digest"]), str(result["resource_digest"]),
                     int(result["resource_count"]), int(result["reference_count"]),
+                    str(result.get("disclosure_policy", "")),
                 )
             graph = build_reference_graph(self._snapshot.resources, self.registry)
             graph.validate()
             publish_snapshot = Snapshot(
                 self._snapshot.revision, self._snapshot.schema_revision, self._snapshot.resources,
-                self._snapshot.provenance, tuple(graph.as_list()),
+                self._snapshot.provenance, tuple(graph.as_list()), policy_document,
             )
             publication = BundleWriter(self.fault_hook).write(publish_snapshot, target)
             result = publication.as_dict()
@@ -158,6 +194,20 @@ class Workspace:
             self._receipts[operation_id] = receipt
             self._snapshot = publish_snapshot
             return receipt, publication
+
+    @staticmethod
+    def _policy_document(policy: DisclosurePolicy | Mapping[str, Any] | None) -> dict[str, Any] | None:
+        if policy is None:
+            return None
+        if isinstance(policy, DisclosurePolicy):
+            if policy.is_default:
+                return None
+            return deep_copy(policy.as_dict())
+        document = deep_copy(dict(policy))
+        normalized = DisclosurePolicy.from_dict(document)
+        if normalized.is_default:
+            return None
+        return deep_copy(normalized.as_dict())
 
     def checkpoint(self, path: str | Path) -> str:
         with self._lock:
@@ -220,6 +270,7 @@ class Workspace:
         return Snapshot(
             int(value["revision"]), str(value["schema_revision"]), deep_copy(value.get("resources", {})),
             deep_copy(value.get("provenance", {})), tuple(deep_copy(value.get("references", []))),
+            deep_copy(value.get("disclosure_policy")) if value.get("disclosure_policy") is not None else None,
         )
 
     @classmethod
@@ -228,6 +279,9 @@ class Workspace:
         snapshot = BundleReader().read(path)
         if snapshot.schema_revision not in {registry.revision, "legacy-v1"}:
             raise WorkspaceError("schema-revision-mismatch", "bundle uses a different schema registry")
-        workspace._snapshot = Snapshot(snapshot.revision, registry.revision, snapshot.resources, snapshot.provenance, snapshot.references)
+        workspace._snapshot = Snapshot(
+            snapshot.revision, registry.revision, snapshot.resources, snapshot.provenance,
+            snapshot.references, snapshot.disclosure_policy,
+        )
         return workspace
 

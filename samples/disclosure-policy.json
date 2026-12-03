@@ -1,0 +1,21 @@
+{
+  "format": "schemashuttle.disclosure-policy/v1",
+  "version": "2026-12-03.1",
+  "name": "secret-provenance-guard",
+  "rules": [
+    {
+      "path": "/data/*",
+      "mode": "collapse",
+      "kind": "Secret",
+      "apiVersion": "v1",
+      "namespace": "*"
+    },
+    {
+      "path": "/stringData/*",
+      "mode": "hash",
+      "kind": "Secret",
+      "apiVersion": "v1",
+      "namespace": "*"
+    }
+  ]
+}

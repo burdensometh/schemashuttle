@@ -137,6 +137,7 @@ class Snapshot:
     resources: Mapping[str, dict[str, Any]]
     provenance: Mapping[str, Any]
     references: tuple[Mapping[str, Any], ...] = ()
+    disclosure_policy: Mapping[str, Any] | None = None
 
     def resource(self, identity: ResourceId | str) -> dict[str, Any] | None:
         key = identity if isinstance(identity, str) else identity.key
@@ -150,4 +151,5 @@ class Snapshot:
             "resources": deep_copy(dict(self.resources)),
             "provenance": deep_copy(dict(self.provenance)),
             "references": deep_copy(list(self.references)),
+            "disclosure_policy": deep_copy(dict(self.disclosure_policy)) if self.disclosure_policy is not None else None,
         }

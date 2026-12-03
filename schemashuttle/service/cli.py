@@ -8,6 +8,7 @@ from pathlib import Path
 import sys
 
 from ..errors import SchemaShuttleError
+from ..disclosure import load_policy
 from ..input import load_layer
 from ..model import Layer
 from ..schema import builtin_registry
@@ -40,6 +41,7 @@ def main(argv: list[str] | None = None) -> int:
     compose = subparsers.add_parser("compose")
     compose.add_argument("layers", nargs="+")
     compose.add_argument("--publish")
+    compose.add_argument("--disclosure-policy", help="declarative provenance disclosure policy JSON document")
     args = parser.parse_args(argv)
     try:
         if args.command == "demo":
@@ -48,7 +50,8 @@ def main(argv: list[str] | None = None) -> int:
         layers = [load_layer(path, ordinal) for ordinal, path in enumerate(args.layers)]
         workspace.apply("cli-compose", layers)
         if args.publish:
-            workspace.publish("cli-publish", args.publish)
+            policy = load_policy(args.disclosure_policy) if args.disclosure_policy else None
+            workspace.publish("cli-publish", args.publish, policy)
         print(workspace.preview().rendered, end="")
         return 0
     except SchemaShuttleError as exc:

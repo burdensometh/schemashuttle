@@ -16,9 +16,10 @@ class Decision:
     operation_id: str = ""
     reason: str = ""
     derived_from: str = ""
+    deleted: bool = False
 
-    def as_dict(self, *, redact_value: bool = False) -> dict[str, Any]:
-        return {
+    def as_dict(self, *, redact_value: bool = False, include_deleted_flag: bool = False) -> dict[str, Any]:
+        body = {
             "action": self.action,
             "source": self.source.as_dict(),
             "value": "<redacted>" if redact_value and self.value is not None else deep_copy(self.value),
@@ -26,12 +27,18 @@ class Decision:
             "reason": self.reason,
             "derived_from": self.derived_from,
         }
+        # The tombstone flag is only emitted for disclosure-enabled documents;
+        # the historical bundle layout keeps its exact six decision keys.
+        if include_deleted_flag:
+            body["deleted"] = self.deleted
+        return body
 
     @classmethod
     def from_dict(cls, value: Mapping[str, Any]) -> "Decision":
         return cls(
             str(value["action"]), SourceRef.from_dict(value["source"]), deep_copy(value.get("value")),
             str(value.get("operation_id", "")), str(value.get("reason", "")), str(value.get("derived_from", "")),
+            bool(value.get("deleted", False)),
         )
 
 
@@ -47,18 +54,25 @@ class OriginRecord:
     def apply(self, decision: Decision, *, deleted: bool = False, sensitive: bool | None = None) -> None:
         if self.winner is not None:
             self.history.append(self.winner)
+        # The decision carries its own tombstone state so every event on the
+        # shadow chain can prove whether it was a delete or a live value.
+        if deleted and not decision.deleted:
+            decision = Decision(
+                decision.action, decision.source, decision.value, decision.operation_id,
+                decision.reason, decision.derived_from, True,
+            )
         self.winner = decision
         self.deleted = deleted
         if sensitive is not None:
             self.sensitive = sensitive
 
-    def as_dict(self, *, include_values: bool = True) -> dict[str, Any]:
-        redact = self.sensitive or not include_values
+    def as_dict(self, *, include_values: bool = True, audit: bool = False, include_deleted_flag: bool = False) -> dict[str, Any]:
+        redact = (self.sensitive or not include_values) and not audit
         return {
             "resource": self.resource,
             "path": self.path,
-            "winner": self.winner.as_dict(redact_value=redact) if self.winner else None,
-            "history": [item.as_dict(redact_value=redact) for item in self.history],
+            "winner": self.winner.as_dict(redact_value=redact, include_deleted_flag=include_deleted_flag) if self.winner else None,
+            "history": [item.as_dict(redact_value=redact, include_deleted_flag=include_deleted_flag) for item in self.history],
             "sensitive": self.sensitive,
             "deleted": self.deleted,
         }
@@ -81,7 +95,7 @@ class OriginJournal:
         return f"{resource}::{path or '/'}"
 
     def clone(self) -> "OriginJournal":
-        return OriginJournal.from_dict(self.as_dict(include_deleted=True, include_values=True))
+        return OriginJournal.from_dict(self.as_dict(include_deleted=True, include_values=True, audit=True, include_deleted_flag=True))
 
     def record(
         self,
@@ -143,20 +157,20 @@ class OriginJournal:
         else:
             self.record(resource, path, source, value, operation_id=operation_id, sensitive=schema.field_rule(path).sensitive)
 
-    def explain(self, resource: str, path: str, *, include_values: bool = True) -> dict[str, Any] | None:
+    def explain(self, resource: str, path: str, *, include_values: bool = True, audit: bool = False) -> dict[str, Any] | None:
         record = self._records.get(self.key(resource, path))
-        return record.as_dict(include_values=include_values) if record else None
+        return record.as_dict(include_values=include_values, audit=audit) if record else None
 
     def live_records(self, resource: str | None = None) -> Iterable[OriginRecord]:
         for record in self._records.values():
             if not record.deleted and (resource is None or record.resource == resource):
                 yield record
 
-    def as_dict(self, *, include_deleted: bool = True, include_values: bool = True) -> dict[str, Any]:
+    def as_dict(self, *, include_deleted: bool = True, include_values: bool = True, audit: bool = False, include_deleted_flag: bool = False) -> dict[str, Any]:
         records = {}
         for key, record in sorted(self._records.items()):
             if include_deleted or not record.deleted:
-                records[key] = record.as_dict(include_values=include_values)
+                records[key] = record.as_dict(include_values=include_values, audit=audit, include_deleted_flag=include_deleted_flag)
         return {"format": "schemashuttle.origins/v2", "records": records}
 
     @classmethod

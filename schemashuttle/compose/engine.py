@@ -82,7 +82,9 @@ class ComposeEngine:
             applied.append(layer.source.source_id)
 
         revision = (base.revision if base else 0) + len(ordered)
-        snapshot = Snapshot(revision, self.registry.revision, resources, journal.as_dict(include_deleted=True, include_values=True))
+        # The authoritative snapshot keeps full decision values; public
+        # redaction is applied later when rendering publication views.
+        snapshot = Snapshot(revision, self.registry.revision, resources, journal.as_dict(include_deleted=True, include_values=True, audit=True, include_deleted_flag=True))
         return ComposeResult(snapshot, journal, tuple(applied), tuple(warnings))
 
     def _write_guard(

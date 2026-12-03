@@ -4,8 +4,9 @@ from __future__ import annotations
 
 from pathlib import Path
 from threading import RLock
-from typing import Any, Iterable
+from typing import Any, Iterable, Mapping
 
+from ..disclosure import DisclosurePolicy
 from ..errors import WorkspaceError
 from ..model import Layer, ResourceId
 from ..schema import SchemaRegistry, builtin_registry
@@ -42,7 +43,19 @@ class SchemaShuttleService:
     def explain(self, workspace_id: str, resource: str, path: str) -> dict[str, Any] | None:
         return self.workspace(workspace_id).explain(resource, path)
 
-    def publish(self, workspace_id: str, operation_id: str, path: str | Path) -> dict[str, Any]:
-        operation, publication = self.workspace(workspace_id).publish(operation_id, path)
+    def audit_view(self, workspace_id: str) -> dict[str, Any]:
+        return self.workspace(workspace_id).audit_view()
+
+    def verify_publication(self, workspace_id: str, path: str | Path) -> dict[str, Any]:
+        return self.workspace(workspace_id).verify_publication(path)
+
+    def publish(
+        self,
+        workspace_id: str,
+        operation_id: str,
+        path: str | Path,
+        policy: DisclosurePolicy | Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        operation, publication = self.workspace(workspace_id).publish(operation_id, path, policy)
         return {"operation": operation.as_dict(), "publication": publication.as_dict()}
 
