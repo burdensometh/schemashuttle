@@ -13,7 +13,7 @@ from typing import Any, Callable, Iterable, Mapping
 
 from ..artifacts import BundleReader, BundleWriter, Preview, PublicationReceipt, create_preview
 from ..compose import ComposeEngine, ConflictPolicy
-from ..errors import WorkspaceError
+from ..errors import ReferenceError, WorkspaceError
 from ..model import Layer, ResourceId, Snapshot, SourceRef, canonical_json, deep_copy
 from ..provenance import OriginJournal
 from ..references import build_reference_graph, rename_resource
@@ -119,7 +119,11 @@ class Workspace:
             journal = OriginJournal.from_dict(self._snapshot.provenance)
             resources, origins = rename_resource(self._snapshot.resources, self.registry, journal, target, new_name, source, operation_id=operation_id)
             graph = build_reference_graph(resources, self.registry)
-            graph.validate()
+            # Rename keeps name-level references intact; stale content pins are
+            # a preview/publish gate, not a rename failure.
+            failures = [edge.as_dict() for edge in graph.edges if edge.status in {"dangling", "ambiguous"}]
+            if failures:
+                raise ReferenceError("invalid-reference-graph", "rename leaves a name reference unresolved", {"edges": failures})
             self._previous = self._snapshot
             self._snapshot = Snapshot(self._snapshot.revision + 1, self.registry.revision, resources, origins.as_dict(include_deleted=True, include_values=True), tuple(graph.as_list()))
             receipt = OperationReceipt(operation_id, "rename", self._snapshot.revision, fingerprint, {"old": target.key, "new": ResourceId(target.api_version, target.kind, target.namespace, new_name).key})
@@ -130,6 +134,11 @@ class Workspace:
         key = resource if isinstance(resource, str) else resource.key
         with self._lock:
             return OriginJournal.from_dict(self._snapshot.provenance).explain(key, path, include_values=include_values)
+
+    def explain_like(self, resource: ResourceId | str, path: str, *, include_values: bool = True) -> dict[str, Any] | None:
+        key = resource if isinstance(resource, str) else resource.key
+        with self._lock:
+            return OriginJournal.from_dict(self._snapshot.provenance).explain_like(key, path, include_values=include_values)
 
     def preview(self) -> Preview:
         with self._lock:

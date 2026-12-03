@@ -42,6 +42,9 @@ class SchemaShuttleService:
     def explain(self, workspace_id: str, resource: str, path: str) -> dict[str, Any] | None:
         return self.workspace(workspace_id).explain(resource, path)
 
+    def explain_like(self, workspace_id: str, resource: str, path: str) -> dict[str, Any] | None:
+        return self.workspace(workspace_id).explain_like(resource, path)
+
     def publish(self, workspace_id: str, operation_id: str, path: str | Path) -> dict[str, Any]:
         operation, publication = self.workspace(workspace_id).publish(operation_id, path)
         return {"operation": operation.as_dict(), "publication": publication.as_dict()}

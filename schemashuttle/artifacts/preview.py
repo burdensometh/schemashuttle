@@ -6,7 +6,12 @@ from dataclasses import dataclass
 from typing import Any, Mapping
 
 from ..model import Snapshot, deep_copy
+from ..provenance import OriginJournal
 from .canonical import render_json, resource_digest
+
+
+# Statuses that explain why a content-pinned reference cannot be published.
+PIN_BLOCKING_STATUSES = frozenset({"pinned-missing", "stale-pin"})
 
 
 @dataclass(frozen=True)
@@ -28,6 +33,7 @@ class Preview:
     digest: str
     rendered: str
     differences: tuple[Difference, ...]
+    references: tuple[Mapping[str, Any], ...] = ()
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -36,6 +42,7 @@ class Preview:
             "digest": self.digest,
             "rendered": self.rendered,
             "differences": [item.as_dict() for item in self.differences],
+            "references": [deep_copy(dict(item)) for item in self.references],
         }
 
 
@@ -55,6 +62,24 @@ def _diff(resource: str, path: str, before: Any, after: Any, output: list[Differ
     output.append(Difference(resource, path or "/", "replace", before, after))
 
 
+def _reference_entries(snapshot: Snapshot) -> tuple[dict[str, Any], ...]:
+    journal = OriginJournal.from_dict(snapshot.provenance)
+    entries: list[dict[str, Any]] = []
+    for edge in snapshot.references:
+        entry = deep_copy(dict(edge))
+        if entry.get("pin_path"):
+            record = journal.explain_like(entry["source"], entry["pin_path"], include_values=False)
+            action = record["winner"].get("action") if record and record.get("winner") else None
+            if entry["status"] == "pin-current" and action == "pin-approved":
+                entry["approval"] = "approved-update"
+            elif entry["status"] in PIN_BLOCKING_STATUSES:
+                entry["approval"] = "unapproved"
+            else:
+                entry["approval"] = "unchanged"
+        entries.append(entry)
+    return tuple(entries)
+
+
 def create_preview(snapshot: Snapshot, previous: Snapshot | None = None) -> Preview:
     differences: list[Difference] = []
     old = previous.resources if previous else {}
@@ -65,5 +90,7 @@ def create_preview(snapshot: Snapshot, previous: Snapshot | None = None) -> Prev
             differences.append(Difference(key, "/", "delete-resource", old[key], None))
         else:
             _diff(key, "", old[key], snapshot.resources[key], differences)
-    return Preview(snapshot.revision, snapshot.schema_revision, resource_digest(snapshot.resources), render_json(snapshot.resources), tuple(differences))
-
+    return Preview(
+        snapshot.revision, snapshot.schema_revision, resource_digest(snapshot.resources),
+        render_json(snapshot.resources), tuple(differences), _reference_entries(snapshot),
+    )

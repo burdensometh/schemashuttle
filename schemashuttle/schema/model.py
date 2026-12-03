@@ -51,6 +51,9 @@ class ReferenceRule:
     namespace_path: str | None = None
     optional: bool = False
     many: bool = False
+    # Name of a sibling field (next to the reference value) that pins the
+    # digest of the target's approved content. Empty means name-only binding.
+    pin_field: str = ""
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -59,6 +62,7 @@ class ReferenceRule:
             "namespace_path": self.namespace_path,
             "optional": self.optional,
             "many": self.many,
+            "pin_field": self.pin_field,
         }
 
 

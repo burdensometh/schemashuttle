@@ -8,6 +8,8 @@ from typing import Any, Iterable, Mapping
 from ..errors import ComposeError, SchemaError
 from ..model import Layer, Snapshot, deep_copy
 from ..provenance import OriginJournal
+from ..references import build_reference_graph
+from ..references.reconcile import reconcile_pins
 from ..schema import ResourceSchema, SchemaRegistry
 from .policy import ConflictPolicy
 
@@ -82,7 +84,16 @@ class ComposeEngine:
             applied.append(layer.source.source_id)
 
         revision = (base.revision if base else 0) + len(ordered)
-        snapshot = Snapshot(revision, self.registry.revision, resources, journal.as_dict(include_deleted=True, include_values=True))
+        # Pin approval is evaluated against the final committed composite, so
+        # a target and its updated reference landing in the same operation are
+        # approved together rather than rejected as a transient mismatch.
+        reconcile_pins(resources, journal, self.registry, operation_id=operation_id)
+        graph = build_reference_graph(resources, self.registry)
+        snapshot = Snapshot(
+            revision, self.registry.revision, resources,
+            journal.as_dict(include_deleted=True, include_values=True),
+            tuple(graph.as_list()),
+        )
         return ComposeResult(snapshot, journal, tuple(applied), tuple(warnings))
 
     def _write_guard(

@@ -38,3 +38,13 @@ def resource_digest(resources: Mapping[str, dict[str, Any]]) -> str:
     from hashlib import sha256
     return sha256(canonical_json(canonical_resources(resources))).hexdigest()
 
+
+def content_digest(resource: Mapping[str, Any]) -> str:
+    """Stable digest of a target resource's full canonical content.
+
+    Content pins store this value so a reference stays bound to the exact
+    target content that was approved, not merely to its name.
+    """
+    from hashlib import sha256
+    return sha256(canonical_json(deep_copy(dict(resource)))).hexdigest()
+

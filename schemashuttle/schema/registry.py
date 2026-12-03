@@ -117,9 +117,14 @@ def builtin_registry() -> SchemaRegistry:
             "/spec/template/spec/containers/[*/command": ListRule("atomic"),
             "/spec/template/spec/containers/[*/args": ListRule("ordered"),
         },
-        field_rules={**common_fields, "/spec/replicas": FieldRule("integer"), "/spec/revisionHistoryLimit": FieldRule("integer", nullable=True)},
+        field_rules={
+            **common_fields,
+            "/spec/replicas": FieldRule("integer"),
+            "/spec/revisionHistoryLimit": FieldRule("integer", nullable=True),
+            "/spec/template/spec/volumes/[*/configMap/contentDigest": FieldRule("string"),
+        },
         reference_rules={
-            "/spec/template/spec/volumes/[*/configMap/name": ReferenceRule(("ConfigMap",), ("v1",)),
+            "/spec/template/spec/volumes/[*/configMap/name": ReferenceRule(("ConfigMap",), ("v1",), pin_field="contentDigest"),
             "/spec/template/spec/volumes/[*/secret/secretName": ReferenceRule(("Secret",), ("v1",), optional=True),
             "/spec/template/spec/serviceAccountName": ReferenceRule(("ServiceAccount",), ("v1",), optional=True),
         },

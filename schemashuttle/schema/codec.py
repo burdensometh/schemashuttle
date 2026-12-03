@@ -51,7 +51,7 @@ def decode_schema(value: Mapping[str, Any]) -> ResourceSchema:
     for path, raw in value.get("references", {}).items():
         if not isinstance(raw, dict):
             raise SchemaError("schema-reference-rule", "reference rule must be an object", {"path": path})
-        _unknown(raw, {"targetKinds", "targetApiVersions", "namespacePath", "optional", "many"}, f"references.{path}")
+        _unknown(raw, {"targetKinds", "targetApiVersions", "namespacePath", "optional", "many", "pinField"}, f"references.{path}")
         kinds = tuple(map(str, raw.get("targetKinds", [])))
         if not kinds:
             raise SchemaError("schema-reference-rule", "reference rule requires targetKinds", {"path": path})
@@ -59,6 +59,7 @@ def decode_schema(value: Mapping[str, Any]) -> ResourceSchema:
             kinds, tuple(map(str, raw.get("targetApiVersions", []))),
             str(raw["namespacePath"]) if raw.get("namespacePath") is not None else None,
             bool(raw.get("optional", False)), bool(raw.get("many", False)),
+            str(raw.get("pinField", "")),
         )
     return ResourceSchema(api_version, kind, list_rules, field_rules, reference_rules, bool(value.get("allowUnknown", True)))
 
@@ -82,6 +83,6 @@ def encode_schema(schema: ResourceSchema) -> dict[str, Any]:
         "allowUnknown": schema.allow_unknown,
         "lists": {path: {"mode": rule.mode, "keys": list(rule.keys), "preserveOrder": rule.preserve_order} for path, rule in sorted(schema.list_rules.items())},
         "fields": {path: {"type": rule.value_type, "nullable": rule.nullable, "sensitive": rule.sensitive, "immutable": rule.immutable} for path, rule in sorted(schema.field_rules.items())},
-        "references": {path: {"targetKinds": list(rule.target_kinds), "targetApiVersions": list(rule.target_api_versions), "namespacePath": rule.namespace_path, "optional": rule.optional, "many": rule.many} for path, rule in sorted(schema.reference_rules.items())},
+        "references": {path: {"targetKinds": list(rule.target_kinds), "targetApiVersions": list(rule.target_api_versions), "namespacePath": rule.namespace_path, "optional": rule.optional, "many": rule.many, "pinField": rule.pin_field} for path, rule in sorted(schema.reference_rules.items())},
     }
 

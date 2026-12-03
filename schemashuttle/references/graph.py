@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Iterable, Mapping
 
+from ..artifacts.canonical import content_digest
 from ..errors import ReferenceError
 from ..model import ResourceId, deep_copy
 from ..schema import ReferenceRule, SchemaRegistry
@@ -32,6 +33,25 @@ def _walk(value: Any, segments: list[str], actual: list[str]) -> Iterable[tuple[
         yield from _walk(value[key], tail, [*actual, key.replace("/", "~1")])
 
 
+def _pointer_get(value: Any, pointer: str) -> Any:
+    current: Any = value
+    for segment in pointer.strip("/").split("/"):
+        if not segment:
+            continue
+        if segment.startswith("["):
+            index = int(segment.strip("[]"))
+            if not isinstance(current, list) or index >= len(current):
+                return None
+            current = current[index]
+        else:
+            if not isinstance(current, dict):
+                return None
+            current = current.get(_decode_segment(segment))
+        if current is None:
+            return None
+    return current
+
+
 @dataclass(frozen=True)
 class ReferenceEdge:
     source: str
@@ -42,9 +62,27 @@ class ReferenceEdge:
     target_api_versions: tuple[str, ...]
     optional: bool
     targets: tuple[str, ...]
+    pin_path: str = ""
+    pinned_digest: str = ""
+    observed_digest: str = ""
+
+    @property
+    def pinned(self) -> bool:
+        # A pin rule is active only when the manifest actually carries a
+        # digest. An empty pin field stays a plain name-only reference, so
+        # existing resources opt in to content locking without migration.
+        return bool(self.pin_path) and bool(self.pinned_digest)
 
     @property
     def status(self) -> str:
+        if self.pinned:
+            # A pin binds to approved target content, so the optional marker
+            # never excuses a missing or drifted target.
+            if not self.targets or len(self.targets) > 1:
+                return "pinned-missing"
+            if self.observed_digest != self.pinned_digest:
+                return "stale-pin"
+            return "pin-current"
         if len(self.targets) == 1:
             return "resolved"
         if not self.targets and self.optional:
@@ -54,7 +92,7 @@ class ReferenceEdge:
         return "ambiguous"
 
     def as_dict(self) -> dict[str, Any]:
-        return {
+        value = {
             "source": self.source,
             "path": self.path,
             "name": self.name,
@@ -65,6 +103,16 @@ class ReferenceEdge:
             "targets": list(self.targets),
             "status": self.status,
         }
+        if self.pinned:
+            value["pin_path"] = self.pin_path
+            value["pinned_digest"] = self.pinned_digest
+            value["observed_digest"] = self.observed_digest
+        return value
+
+
+# Statuses that publication must reject. Name-only optional references are
+# allowed to have no target; pinned references never are.
+UNPUBLISHABLE_STATUSES = frozenset({"dangling", "ambiguous", "pinned-missing", "stale-pin"})
 
 
 class ReferenceGraph:
@@ -72,7 +120,7 @@ class ReferenceGraph:
         self.edges = tuple(sorted(edges, key=lambda edge: (edge.source, edge.path, edge.name)))
 
     def validate(self) -> None:
-        failures = [edge.as_dict() for edge in self.edges if edge.status in {"dangling", "ambiguous"}]
+        failures = [edge.as_dict() for edge in self.edges if edge.status in UNPUBLISHABLE_STATUSES]
         if failures:
             raise ReferenceError("invalid-reference-graph", "reference graph contains unresolved edges", {"edges": failures})
 
@@ -92,6 +140,11 @@ def _namespace_at(resource: Mapping[str, Any], pointer: str | None, fallback: st
             return fallback
         value = value[_decode_segment(segment)]
     return str(value)
+
+
+def _pin_pointer(actual_path: str, pin_field: str) -> str:
+    parent, _, _ = actual_path.rpartition("/")
+    return f"{parent}/{pin_field}" if parent else f"/{pin_field}"
 
 
 def build_reference_graph(resources: Mapping[str, dict[str, Any]], registry: SchemaRegistry) -> ReferenceGraph:
@@ -118,6 +171,19 @@ def build_reference_graph(resources: Mapping[str, dict[str, Any]], registry: Sch
                         if rule.target_api_versions and identity.api_version not in rule.target_api_versions:
                             continue
                         matches.append(target_key)
-                    edges.append(ReferenceEdge(source_key, actual_path, name, namespace, rule.target_kinds, rule.target_api_versions, rule.optional, tuple(sorted(matches))))
+                    matches.sort()
+                    pin_path = ""
+                    pinned_digest = ""
+                    observed_digest = ""
+                    if rule.pin_field:
+                        pin_path = _pin_pointer(actual_path, rule.pin_field)
+                        pin_value = _pointer_get(resource, pin_path)
+                        pinned_digest = "" if pin_value is None else str(pin_value)
+                        if len(matches) == 1:
+                            observed_digest = content_digest(resources[matches[0]])
+                    edges.append(ReferenceEdge(
+                        source_key, actual_path, name, namespace,
+                        rule.target_kinds, rule.target_api_versions, rule.optional,
+                        tuple(matches), pin_path, pinned_digest, observed_digest,
+                    ))
     return ReferenceGraph(edges)
-

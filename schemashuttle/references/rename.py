@@ -55,6 +55,11 @@ def rename_resource(
     for source_key, path in incoming:
         _set_pointer(output[source_key], path, new_name)
         origins.record(source_key, path, source, new_name, action="derived-rename", operation_id=operation_id, derived_from=old_key)
-    # The operation is accepted only if all previously resolved references still resolve.
-    build_reference_graph(output, registry).validate()
+    # The operation is accepted only if every name-level reference still
+    # resolves. A content pin naturally goes stale when its target's identity
+    # changes; that drift is reported by the graph and re-approved separately.
+    graph = build_reference_graph(output, registry)
+    failures = [edge.as_dict() for edge in graph.edges if edge.status in {"dangling", "ambiguous"}]
+    if failures:
+        raise ReferenceError("invalid-reference-graph", "rename leaves a name reference unresolved", {"edges": failures})
     return output, origins

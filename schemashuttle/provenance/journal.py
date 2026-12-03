@@ -8,6 +8,21 @@ from typing import Any, Iterable, Mapping
 from ..model import SourceRef, deep_copy
 
 
+def _same_path_ignoring_list_indices(left: str, right: str) -> bool:
+    left_parts = [part for part in left.strip("/").split("/") if part]
+    right_parts = [part for part in right.strip("/").split("/") if part]
+    if len(left_parts) != len(right_parts):
+        return False
+    for left_part, right_part in zip(left_parts, right_parts):
+        left_is_index = left_part.startswith("[") and left_part.endswith("]")
+        right_is_index = right_part.startswith("[") and right_part.endswith("]")
+        if left_is_index and right_is_index:
+            continue
+        if left_part != right_part:
+            return False
+    return True
+
+
 @dataclass(frozen=True)
 class Decision:
     action: str
@@ -146,6 +161,35 @@ class OriginJournal:
     def explain(self, resource: str, path: str, *, include_values: bool = True) -> dict[str, Any] | None:
         record = self._records.get(self.key(resource, path))
         return record.as_dict(include_values=include_values) if record else None
+
+    def explain_like(self, resource: str, path: str, *, include_values: bool = True) -> dict[str, Any] | None:
+        """Explain a pointer whose list segments may be positional.
+
+        Reference edges address list items positionally (``[0]``) while the
+        journal keys keyed-list items by their merge key (``[settings]``).
+        Resolve to the keyed spelling, falling back to the raw path.
+        """
+        direct = self.explain(resource, path, include_values=include_values)
+        if direct is not None:
+            return direct
+        resolved = self.resolve_path(resource, path)
+        if resolved is None:
+            return None
+        record = self._records.get(self.key(resource, resolved))
+        return record.as_dict(include_values=include_values) if record else None
+
+    def resolve_path(self, resource: str, path: str) -> str | None:
+        """Map a possibly positional pointer to the journal's stored path."""
+        if self.key(resource, path) in self._records:
+            return path
+        prefix = resource + "::"
+        for key in self._records:
+            if not key.startswith(prefix):
+                continue
+            journal_path = key[len(prefix):]
+            if _same_path_ignoring_list_indices(journal_path, path):
+                return journal_path
+        return None
 
     def live_records(self, resource: str | None = None) -> Iterable[OriginRecord]:
         for record in self._records.values():
